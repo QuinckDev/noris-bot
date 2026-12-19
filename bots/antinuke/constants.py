@@ -1,0 +1,17 @@
+ACTIONS: dict[str, str] = {
+    "role_normal": "Выдача/Снятие обычных ролей",
+    "role_protected": "Выдача/Снятие запрещённых ролей",
+    "role_create": "Создание ролей",
+    "role_delete": "Удаление ролей",
+    "role_update": "Изменение прав ролей",
+    "channel_create": "Создание каналов/категорий",
+    "channel_delete": "Удаление каналов/категорий",
+    "channel_update": "Изменение каналов",
+    "member_ban": "Бан участников",
+    "member_kick": "Кик / Тайм-аут участников",
+    "bot_add": "Добавление ботов/интеграций",
+    "webhook_manage": "Управление вебхуками",
+    "guild_update": "Изменение настроек сервера",
+    "assets_delete": "Удаление эмодзи/стикеров",
+    "mass_mention": "Упоминание @everyone / @here",
+}

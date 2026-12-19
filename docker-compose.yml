@@ -1,0 +1,27 @@
+services:
+  noris-main:
+    build: .
+    container_name: noris_main
+    restart: unless-stopped
+    env_file: .env
+    command: python bots/noris_main/main.py
+    volumes:
+      - ./data:/app/data
+
+  noris-antinuke:
+    build: .
+    container_name: noris_antinuke
+    restart: unless-stopped
+    env_file: .env
+    command: python bots/antinuke/main.py
+    volumes:
+      - ./data:/app/data
+
+  noris-mod:
+    build: .
+    container_name: noris_mod
+    restart: unless-stopped
+    env_file: .env
+    command: python bots/moderation/main.py
+    volumes:
+      - ./data:/app/data
