@@ -18,8 +18,12 @@ PERMISSION_CATEGORIES: dict[str, dict[str, str]] = {
         "description": "Управление защитой сервера и панелью /antinuke",
     },
     "moderation": {
-        "label": "Модерация (/mod-setup)",
-        "description": "Доступ к настройке бота модерации (/mod-setup)",
+        "label": "Модерация (/mod-setup, /mod-manage)",
+        "description": "Доступ к настройке модерации, управлению модераторами и удалению истории",
+    },
+    "support": {
+        "label": "Саппорты (/sup-setup, /sup-manage)",
+        "description": "Доступ к настройке ветки саппортов и управлению саппортами",
     },
 }
 

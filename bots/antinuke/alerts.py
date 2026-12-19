@@ -1,10 +1,72 @@
 import json
 import re
+import time
 import discord
 from core.database import get_db
 from core.style import safe_defer, send_error_card
 from bots.antinuke.constants import ACTIONS
 from bots.antinuke.db import DB_NAME, get_config, is_quarantined
+
+
+async def can_release_quarantine(guild: discord.Guild, member: discord.Member) -> bool:
+    if member.id == guild.owner_id:
+        return True
+    if await is_quarantined(guild.id, member.id):
+        return False
+    cfg = await get_config(guild.id)
+    ping_targets = set(cfg["ping_targets"])
+    user_role_ids = {r.id for r in member.roles if not r.is_default()}
+    return (member.id in ping_targets) or bool(user_role_ids & ping_targets)
+
+
+async def release_quarantine_member(
+    guild: discord.Guild,
+    user_id: int,
+    released_by: discord.abc.User,
+) -> dict | None:
+    """Снимает активный карантин с пользователя, восстанавливает сохранённые роли и возвращает запись."""
+    cfg = await get_config(guild.id)
+    db = await get_db(DB_NAME)
+    async with db.execute(
+        "SELECT saved_roles, action_type, group_name, quarantined_at FROM quarantines WHERE guild_id = ? AND user_id = ? AND active = 1",
+        (guild.id, user_id),
+    ) as cur:
+        row = await cur.fetchone()
+
+    if not row:
+        await db.close()
+        return None
+
+    await db.execute(
+        "UPDATE quarantines SET active = 0 WHERE guild_id = ? AND user_id = ?",
+        (guild.id, user_id),
+    )
+    await db.execute(
+        "DELETE FROM action_logs WHERE guild_id = ? AND user_id = ?",
+        (guild.id, user_id),
+    )
+    await db.commit()
+    await db.close()
+
+    q_role = guild.get_role(cfg["quarantine_role_id"]) if cfg["quarantine_role_id"] else None
+    member = guild.get_member(user_id)
+
+    if member:
+        saved_ids = json.loads(row["saved_roles"] or "[]")
+        roles_to_restore = [
+            r for rid in saved_ids
+            if (r := guild.get_role(rid)) and r < guild.me.top_role and not r.managed
+        ]
+        current_managed = [r for r in member.roles if r.managed and not r.is_default()]
+        final_roles = list({*roles_to_restore, *current_managed})
+        if q_role and q_role in final_roles:
+            final_roles.remove(q_role)
+        try:
+            await member.edit(roles=final_roles, reason=f"Antinuke: карантин снят ({released_by})")
+        except discord.Forbidden:
+            pass
+
+    return dict(row)
 
 
 async def enforce_quarantine_roles(
@@ -111,58 +173,18 @@ class UnquarantineButton(
                 "Вы находитесь в карантине и не можете снимать его.",
             )
 
-        cfg = await get_config(guild.id)
-        ping_targets = set(cfg["ping_targets"])
-        user_role_ids = {r.id for r in interaction.user.roles if not r.is_default()}
-        is_pinged = (interaction.user.id in ping_targets) or bool(user_role_ids & ping_targets)
-
-        if interaction.user.id != guild.owner_id and not is_pinged:
+        if not await can_release_quarantine(guild, interaction.user):
             return await send_error_card(
                 interaction,
                 "Нет доступа",
                 "Снимать карантин могут только пользователи и роли, указанные в пингах при карантине.",
             )
 
-        db = await get_db(DB_NAME)
-        async with db.execute(
-            "SELECT saved_roles, action_type, group_name FROM quarantines WHERE guild_id = ? AND user_id = ? AND active = 1",
-            (guild.id, self.user_id),
-        ) as cur:
-            row = await cur.fetchone()
-
+        row = await release_quarantine_member(guild, self.user_id, interaction.user)
         if not row:
-            await db.close()
             return await send_error_card(interaction, "Информация", "Карантин уже был снят ранее.")
 
-        await db.execute(
-            "UPDATE quarantines SET active = 0 WHERE guild_id = ? AND user_id = ?",
-            (guild.id, self.user_id),
-        )
-        await db.execute(
-            "DELETE FROM action_logs WHERE guild_id = ? AND user_id = ?",
-            (guild.id, self.user_id),
-        )
-        await db.commit()
-        await db.close()
-
-        q_role = guild.get_role(cfg["quarantine_role_id"]) if cfg["quarantine_role_id"] else None
         member = guild.get_member(self.user_id)
-
-        if member:
-            saved_ids = json.loads(row["saved_roles"])
-            roles_to_restore = [
-                r for rid in saved_ids
-                if (r := guild.get_role(rid)) and r < guild.me.top_role and not r.managed
-            ]
-            current_unmanaged = [r for r in member.roles if r.managed and not r.is_default()]
-            final_roles = list({*roles_to_restore, *current_unmanaged})
-            if q_role and q_role in final_roles:
-                final_roles.remove(q_role)
-            try:
-                await member.edit(roles=final_roles, reason=f"Antinuke: карантин снят ({interaction.user})")
-            except discord.Forbidden:
-                pass
-
         target_user = member or await interaction.client.fetch_user(self.user_id)
         action_label = ACTIONS.get(row["action_type"], row["action_type"])
         updated_view = _build_quarantine_view(
@@ -228,13 +250,14 @@ async def quarantine_member(
     ]
     unremovable_roles = [r for r in member.roles if r.managed and not r.is_default()]
     saved_ids = [r.id for r in removable_roles]
+    now = int(time.time())
 
     await db.execute(
         """
-        INSERT OR REPLACE INTO quarantines (guild_id, user_id, saved_roles, action_type, group_name, active)
-        VALUES (?, ?, ?, ?, ?, 1)
+        INSERT OR REPLACE INTO quarantines (guild_id, user_id, saved_roles, action_type, group_name, active, quarantined_at)
+        VALUES (?, ?, ?, ?, ?, 1, ?)
         """,
-        (guild.id, member.id, json.dumps(saved_ids), action_type, group_name),
+        (guild.id, member.id, json.dumps(saved_ids), action_type, group_name, now),
     )
     await db.commit()
     await db.close()

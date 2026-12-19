@@ -24,11 +24,13 @@ class ModerationBot(commands.Bot):
 
         self.tree.on_error = self._on_tree_error
 
-        cogs_path = Path(__file__).resolve().parent / "cogs"
-        for file in sorted(cogs_path.glob("*.py")):
+        cogs_root = Path(__file__).resolve().parent / "cogs"
+        for file in sorted(cogs_root.rglob("*.py")):
             if file.name.startswith("_"):
                 continue
-            await self.load_extension(f"bots.moderation.cogs.{file.stem}")
+            rel = file.relative_to(cogs_root).with_suffix("")
+            ext_name = "bots.moderation.cogs." + ".".join(rel.parts)
+            await self.load_extension(ext_name)
 
         await self.tree.sync()
 

@@ -204,7 +204,7 @@ class DenialModal(discord.ui.Modal, title="Недопуск на верифик�
         denial_role_id = cfg.get("denial_role_id")
         denial_role = guild.get_role(denial_role_id) if denial_role_id else None
         if not denial_role:
-            return await send_error_card(interaction, "Не настроено", "Роль **Недопуск** не настроена в `/mod-setup`.")
+            return await send_error_card(interaction, "Не настроено", "Роль **Недопуск** не настроена в `/sup-setup`.")
         if denial_role >= guild.me.top_role:
             return await send_error_card(interaction, "Ошибка иерархии", f"Роль {denial_role.mention} выше роли бота.")
 
@@ -796,7 +796,7 @@ class SupportVerifyRow(discord.ui.ActionRow["ActionPanelView"]):
         target_role_id = cfg.get(role_key)
         target_role = guild.get_role(target_role_id) if target_role_id else None
         if not target_role:
-            return await send_error_card(interaction, "Не настроено", f"Роль **{gender_title}** не задана в `/mod-setup`.")
+            return await send_error_card(interaction, "Не настроено", f"Роль **{gender_title}** не задана в `/sup-setup`.")
         if target_role >= guild.me.top_role:
             return await send_error_card(interaction, "Ошибка иерархии", f"Роль {target_role.mention} выше роли бота.")
 
@@ -926,7 +926,7 @@ class ModeratorExtraRow(discord.ui.ActionRow["ActionPanelView"]):
             return await send_error_card(
                 interaction,
                 "Не настроено",
-                "Роли **Парень** и **Девушка** должны быть заданы в `/mod-setup`.",
+                "Роли **Парень** и **Девушка** должны быть заданы в `/sup-setup`.",
             )
 
         if male_role in target.roles:

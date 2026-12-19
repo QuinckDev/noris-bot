@@ -5,6 +5,9 @@ PUNISHMENT_REMARK = "remark"
 PUNISHMENT_WARN = "warn"
 PUNISHMENT_DENIAL = "denial"
 
+BRANCH_MODERATION = "moderation"
+BRANCH_SUPPORT = "support"
+
 PUNISHMENT_LABELS: dict[str, str] = {
     PUNISHMENT_BAN: "Блокировка",
     PUNISHMENT_CMUTE: "Текстовый мут",
@@ -38,12 +41,15 @@ MOD_STAT_COLUMNS: dict[str, str] = {
     PUNISHMENT_REMARK: "remarks_count",
 }
 
-ROLE_SLOT_META: dict[str, tuple[str, str]] = {
+SUP_ROLE_SLOT_META: dict[str, tuple[str, str]] = {
     "unverify_role_id": ("Unverify (новички)", "unverify"),
     "male_role_id": ("Парень (гендер)", "Парень"),
     "female_role_id": ("Девушка (гендер)", "Девушка"),
     "denial_role_id": ("Недопуск", "недопуск"),
     "support_role_id": ("Роль Support", "Support"),
+}
+
+MOD_ROLE_SLOT_META: dict[str, tuple[str, str]] = {
     "moderator_role_id": ("Роль Moderator", "Moderator"),
     "ban_role_id": ("Блокировка (ban)", "ban"),
     "cmute_role_id": ("Текстовый мут (c.mute)", "c.mute"),
@@ -51,16 +57,25 @@ ROLE_SLOT_META: dict[str, tuple[str, str]] = {
     "remark_role_id": ("Замечание", "замечание"),
 }
 
-LOG_THREAD_SLOTS: list[tuple[str, str]] = [
+ROLE_SLOT_META: dict[str, tuple[str, str]] = {
+    **SUP_ROLE_SLOT_META,
+    **MOD_ROLE_SLOT_META,
+}
+
+MOD_LOG_THREAD_SLOTS: list[tuple[str, str]] = [
     ("log_ban_thread_id", "Блокировки (ban)"),
     ("log_cmute_thread_id", "Текстовые муты (c.mute)"),
     ("log_vmute_thread_id", "Голосовые муты (v.mute)"),
     ("log_remark_thread_id", "Замечания"),
     ("log_warn_thread_id", "Предупреждения"),
-    ("log_verify_thread_id", "Верификации (Парень / Девушка)"),
-    ("log_denial_thread_id", "Недопуски"),
     ("log_gender_thread_id", "Смена гендера"),
     ("log_unpunish_thread_id", "Снятие наказаний (опц., иначе в ветку наказания)"),
 ]
 
+SUP_LOG_THREAD_SLOTS: list[tuple[str, str]] = [
+    ("log_verify_thread_id", "Верификации (Парень / Девушка)"),
+    ("log_denial_thread_id", "Недопуски"),
+]
+
+LOG_THREAD_SLOTS: list[tuple[str, str]] = MOD_LOG_THREAD_SLOTS + SUP_LOG_THREAD_SLOTS
 LOG_SLOT_LABELS: dict[str, str] = dict(LOG_THREAD_SLOTS)

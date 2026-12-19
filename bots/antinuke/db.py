@@ -68,9 +68,16 @@ async def init_antinuke_db():
             action_type TEXT NOT NULL,
             group_name TEXT NOT NULL,
             active INTEGER NOT NULL DEFAULT 1,
+            quarantined_at INTEGER,
             PRIMARY KEY (guild_id, user_id)
         );
     """)
+
+    async with db.execute("PRAGMA table_info(quarantines)") as cur:
+        q_cols = {row["name"] for row in await cur.fetchall()}
+    if "quarantined_at" not in q_cols:
+        await db.execute("ALTER TABLE quarantines ADD COLUMN quarantined_at INTEGER")
+
     await db.commit()
     await db.close()
 
@@ -95,6 +102,22 @@ async def get_active_quarantined_user_ids(guild_id: int) -> list[int]:
         rows = await cur.fetchall()
     await db.close()
     return [r["user_id"] for r in rows]
+
+
+async def get_active_quarantines(guild_id: int) -> list[dict]:
+    db = await get_db(DB_NAME)
+    async with db.execute(
+        """
+        SELECT guild_id, user_id, saved_roles, action_type, group_name, quarantined_at
+        FROM quarantines
+        WHERE guild_id = ? AND active = 1
+        ORDER BY COALESCE(quarantined_at, 0) DESC, user_id ASC
+        """,
+        (guild_id,),
+    ) as cur:
+        rows = [dict(r) for r in await cur.fetchall()]
+    await db.close()
+    return rows
 
 
 async def get_group_member_ids(guild_id: int) -> list[int]:
