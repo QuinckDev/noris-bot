@@ -17,14 +17,15 @@ UNIT_SECONDS = {
 }
 
 PERMANENT_KEYWORDS = {"0", "perm", "permanent", "inf", "навсегда", "бессрочно"}
+MAX_DURATION_SECONDS = 315_360_000  # 10 лет
 
 
 def parse_duration(raw: str, *, allow_permanent: bool = False) -> tuple[bool, int | None]:
-    '''
-    Parses duration strings like '10m', '1h', '7d', '1d 12h'.
-    When allow_permanent=False (default), only strictly positive durations are accepted.
-    Returns (is_valid, seconds_or_None_for_permanent).
-    '''
+    """
+    Парсит строки длительности вроде '10m', '1h', '7d', '1d 12h'.
+    При allow_permanent=False допускаются только строго положительные сроки.
+    Возвращает (is_valid, seconds_or_None_for_permanent).
+    """
     cleaned = raw.strip().lower()
     if not cleaned:
         return False, None
@@ -47,6 +48,8 @@ def parse_duration(raw: str, *, allow_permanent: bool = False) -> tuple[bool, in
 
     if total <= 0:
         return (True, None) if allow_permanent else (False, None)
+    if total > MAX_DURATION_SECONDS:
+        return False, None
     return True, total
 
 
@@ -91,3 +94,16 @@ def can_use_moderator(member: discord.Member, cfg: dict) -> bool:
         return True
     role_id = cfg.get("moderator_role_id")
     return bool(role_id and any(r.id == role_id for r in member.roles))
+
+
+def check_target_hierarchy(caller: discord.Member, target: discord.Member) -> str | None:
+    """Возвращает текст ошибки, если caller не имеет права наказывать target."""
+    if caller.id == caller.guild.owner_id:
+        return None
+    if target.id == caller.id:
+        return "Нельзя применить наказание к самому себе."
+    if target.id == caller.guild.owner_id:
+        return "Нельзя применить наказание к владельцу сервера."
+    if target.top_role >= caller.top_role:
+        return "Нельзя применить наказание к пользователю с ролью выше или равной вашей."
+    return None

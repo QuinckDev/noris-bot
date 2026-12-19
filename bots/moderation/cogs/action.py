@@ -1,8 +1,10 @@
 import time
+import traceback
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
-from core.database import get_db
+from core.database import db_session
+from core.permissions import is_user_quarantined
 from core.style import NorisLayout, noris_card, safe_defer, send_error_card, spawn_background
 from bots.moderation.constants import (
     MOD_STAT_COLUMNS,
@@ -27,6 +29,7 @@ from bots.moderation.db import (
     deactivate_punishment_by_type,
     get_mod_config,
     get_user_active_punishments,
+    has_active_punishment_of_type,
     increment_staff_stat,
     remove_one_warn,
 )
@@ -34,6 +37,7 @@ from bots.moderation.logger import send_mod_log
 from bots.moderation.utils import (
     can_use_moderator,
     can_use_support,
+    check_target_hierarchy,
     detect_device,
     format_duration,
     parse_duration,
@@ -75,38 +79,42 @@ async def _apply_automatic_ban_for_warns(
         except (discord.Forbidden, discord.HTTPException):
             pass
 
-    if target.voice and target.voice.channel:
-        try:
-            await target.move_to(None, reason=f"Автоблокировка: {reason}")
-        except (discord.Forbidden, discord.HTTPException):
-            pass
-
     await clear_active_warns(guild.id, target.id)
     await create_punishment(guild.id, target.id, bot_user_id, PUNISHMENT_BAN, reason, None)
 
-    await send_mod_log(
-        guild=guild,
-        thread_id=cfg.get(PUNISHMENT_LOG_COLUMNS[PUNISHMENT_BAN]),
-        card_title="Модерация • Выдано: Блокировка",
-        body=(
-            f"• **Нарушитель:** {target.mention} (`{target.id}`)\n"
-            f"• **Модератор:** Система (Автонаказание)\n"
-            f"• **Срок:** Навсегда\n"
-            f"• **Причина:** {reason}"
-        ),
-        target_user=target,
-    )
+    async def _post_autoban():
+        fresh_target = guild.get_member(target.id) or target
+        if isinstance(fresh_target, discord.Member) and fresh_target.voice and fresh_target.voice.channel:
+            try:
+                await fresh_target.move_to(None, reason=f"Автоблокировка: {reason}")
+            except (discord.Forbidden, discord.HTTPException):
+                pass
 
-    await _notify_user_dm(
-        target,
-        f"{guild.name} • Блокировка",
-        (
-            f"Вам выдано автоматическое наказание: **Блокировка**\n"
-            f"• **Выдал:** Система (Автонаказание)\n"
-            f"• **Срок:** Навсегда\n"
-            f"• **Причина:** {reason}"
-        ),
-    )
+        await send_mod_log(
+            guild=guild,
+            thread_id=cfg.get(PUNISHMENT_LOG_COLUMNS[PUNISHMENT_BAN]),
+            card_title="Модерация • Выдано: Блокировка",
+            body=(
+                f"• **Нарушитель:** {target.mention} (`{target.id}`)\n"
+                f"• **Модератор:** Система (Автонаказание)\n"
+                f"• **Срок:** Навсегда\n"
+                f"• **Причина:** {reason}"
+            ),
+            target_user=target,
+        )
+
+        await _notify_user_dm(
+            target,
+            f"{guild.name} • Блокировка",
+            (
+                f"Вам выдано автоматическое наказание: **Блокировка**\n"
+                f"• **Выдал:** Система (Автонаказание)\n"
+                f"• **Срок:** Навсегда\n"
+                f"• **Причина:** {reason}"
+            ),
+        )
+
+    spawn_background(_post_autoban(), label="autoban_post_effects")
 
 
 async def _issue_warn_with_escalation(
@@ -119,7 +127,7 @@ async def _issue_warn_with_escalation(
     cfg: dict,
     bot_user_id: int,
 ) -> tuple[int, int]:
-    """Выдаёт предупреждение и при 3/3 запускает автоблокировку. Возвращает (active_warns, warn_seconds)."""
+    """Выдаёт предупреждение и при 3/3 сразу применяет автоблокировку. Возвращает (active_warns, warn_seconds)."""
     warn_seconds = int(cfg.get("warn_duration_seconds") or DEFAULT_WARN_DURATION)
     now = int(time.time())
     expires_at = now + warn_seconds
@@ -154,11 +162,12 @@ async def _issue_warn_with_escalation(
             ),
         )
 
-        if active_warns >= 3:
-            fresh_target = guild.get_member(target.id) or target
-            await _apply_automatic_ban_for_warns(guild, fresh_target, cfg, bot_user_id)
-
     spawn_background(_post_warn_effects(), label="warn_post_effects")
+
+    if active_warns >= 3:
+        fresh_target = guild.get_member(target.id) or target
+        await _apply_automatic_ban_for_warns(guild, fresh_target, cfg, bot_user_id)
+
     return active_warns, warn_seconds
 
 
@@ -182,6 +191,14 @@ class DenialModal(discord.ui.Modal, title="Недопуск на верифик�
         target = guild.get_member(self.panel.target.id)
         if not target:
             return await send_error_card(interaction, "Ошибка", "Пользователь покинул сервер.")
+
+        hierarchy_err = check_target_hierarchy(interaction.user, target)
+        if hierarchy_err:
+            return await send_error_card(interaction, "Ошибка иерархии", hierarchy_err)
+
+        reason = self.reason_input.value.strip()
+        if not reason:
+            return await send_error_card(interaction, "Пустая причина", "Укажите непустую причину недопуска.")
 
         cfg = await get_mod_config(guild.id)
         denial_role_id = cfg.get("denial_role_id")
@@ -210,7 +227,6 @@ class DenialModal(discord.ui.Modal, title="Недопуск на верифик�
                 "Не удалось изменить роли пользователя. Проверьте права бота и иерархию ролей.",
             )
 
-        reason = self.reason_input.value.strip()
         await create_punishment(guild.id, target.id, interaction.user.id, PUNISHMENT_DENIAL, reason, None)
         await increment_staff_stat(guild.id, interaction.user.id, "support", "denials_count", 1)
 
@@ -288,6 +304,14 @@ class IssueBanModal(discord.ui.Modal, title="Выдача наказания"):
         if not target:
             return await send_error_card(interaction, "Ошибка", "Пользователь покинул сервер.")
 
+        hierarchy_err = check_target_hierarchy(interaction.user, target)
+        if hierarchy_err:
+            return await send_error_card(interaction, "Ошибка иерархии", hierarchy_err)
+
+        reason = self.reason_input.value.strip()
+        if not reason:
+            return await send_error_card(interaction, "Пустая причина", "Укажите непустую причину наказания.")
+
         raw_dur = self.duration_input.value.strip()
         is_perm = self._is_permanent_checked()
 
@@ -307,8 +331,8 @@ class IssueBanModal(discord.ui.Modal, title="Выдача наказания"):
                     "Не указана длительность",
                     "Укажи длительность блокировки (например: `1h`, `1d`, `7d`) или отметь **Бессрочная блокировка**.",
                 )
-            ok, seconds = parse_duration(raw_dur, allow_permanent=False)
-            if not ok or not seconds:
+            ok, seconds = parse_duration(raw_dur, allow_permanent=not HAS_MODAL_CHECKBOX)
+            if not ok or (HAS_MODAL_CHECKBOX and not seconds):
                 return await send_error_card(
                     interaction,
                     "Неверный формат длительности",
@@ -317,7 +341,6 @@ class IssueBanModal(discord.ui.Modal, title="Выдача наказания"):
 
         cfg = await get_mod_config(guild.id)
         label = PUNISHMENT_LABELS[PUNISHMENT_BAN]
-        reason = self.reason_input.value.strip()
 
         role_id = cfg.get(PUNISHMENT_ROLE_COLUMNS[PUNISHMENT_BAN])
         role = guild.get_role(role_id) if role_id else None
@@ -358,9 +381,10 @@ class IssueBanModal(discord.ui.Modal, title="Выдача наказания"):
         )
 
         async def _post_ban():
-            if target.voice and target.voice.channel:
+            fresh_target = guild.get_member(target.id)
+            if fresh_target and fresh_target.voice and fresh_target.voice.channel:
                 try:
-                    await target.move_to(None, reason=f"{label}: обновление голосовой сессии")
+                    await fresh_target.move_to(None, reason=f"{label}: обновление голосовой сессии")
                 except (discord.Forbidden, discord.HTTPException):
                     pass
 
@@ -420,6 +444,14 @@ class IssueTimedMuteModal(discord.ui.Modal, title="Выдача наказани
         if not target:
             return await send_error_card(interaction, "Ошибка", "Пользователь покинул сервер.")
 
+        hierarchy_err = check_target_hierarchy(interaction.user, target)
+        if hierarchy_err:
+            return await send_error_card(interaction, "Ошибка иерархии", hierarchy_err)
+
+        reason = self.reason_input.value.strip()
+        if not reason:
+            return await send_error_card(interaction, "Пустая причина", "Укажите непустую причину наказания.")
+
         ok, seconds = parse_duration(self.duration_input.value, allow_permanent=False)
         if not ok or not seconds:
             return await send_error_card(
@@ -431,7 +463,6 @@ class IssueTimedMuteModal(discord.ui.Modal, title="Выдача наказани
         cfg = await get_mod_config(guild.id)
         ptype = self.punishment_type
         label = PUNISHMENT_LABELS[ptype]
-        reason = self.reason_input.value.strip()
 
         role_id = cfg.get(PUNISHMENT_ROLE_COLUMNS[ptype])
         role = guild.get_role(role_id) if role_id else None
@@ -471,9 +502,10 @@ class IssueTimedMuteModal(discord.ui.Modal, title="Выдача наказани
         )
 
         async def _post_mute():
-            if ptype == PUNISHMENT_VMUTE and target.voice and target.voice.channel:
+            fresh_target = guild.get_member(target.id)
+            if ptype == PUNISHMENT_VMUTE and fresh_target and fresh_target.voice and fresh_target.voice.channel:
                 try:
-                    await target.move_to(None, reason=f"{label}: обновление голосовой сессии")
+                    await fresh_target.move_to(None, reason=f"{label}: обновление голосовой сессии")
                 except (discord.Forbidden, discord.HTTPException):
                     pass
 
@@ -543,10 +575,17 @@ class IssueFixedPunishmentModal(discord.ui.Modal, title="Выдача наказ
         if not target:
             return await send_error_card(interaction, "Ошибка", "Пользователь покинул сервер.")
 
+        hierarchy_err = check_target_hierarchy(interaction.user, target)
+        if hierarchy_err:
+            return await send_error_card(interaction, "Ошибка иерархии", hierarchy_err)
+
+        reason = self.reason_input.value.strip()
+        if not reason:
+            return await send_error_card(interaction, "Пустая причина", "Укажите непустую причину наказания.")
+
         cfg = await get_mod_config(guild.id)
         ptype = self.punishment_type
         label = PUNISHMENT_LABELS[ptype]
-        reason = self.reason_input.value.strip()
 
         if ptype == PUNISHMENT_REMARK:
             role_id = cfg.get(PUNISHMENT_ROLE_COLUMNS[PUNISHMENT_REMARK])
@@ -660,10 +699,13 @@ class RemovePunishmentModal(discord.ui.Modal, title="Снятие наказан
         if not target:
             return await send_error_card(interaction, "Ошибка", "Пользователь покинул сервер.")
 
+        reason = self.reason_input.value.strip()
+        if not reason:
+            return await send_error_card(interaction, "Пустая причина", "Укажите непустую причину снятия.")
+
         cfg = await get_mod_config(guild.id)
         ptype = self.punishment_type
         label = PUNISHMENT_LABELS[ptype]
-        reason = self.reason_input.value.strip()
 
         if ptype == PUNISHMENT_WARN:
             await remove_one_warn(guild.id, target.id)
@@ -679,9 +721,13 @@ class RemovePunishmentModal(discord.ui.Modal, title="Снятие наказан
                     pass
 
             if ptype == PUNISHMENT_DENIAL:
+                male_id = cfg.get("male_role_id")
+                female_id = cfg.get("female_role_id")
+                member_role_ids = {r.id for r in target.roles}
+                has_gender = (male_id and male_id in member_role_ids) or (female_id and female_id in member_role_ids)
                 unv_id = cfg.get("unverify_role_id")
                 unv_role = guild.get_role(unv_id) if unv_id else None
-                if unv_role and unv_role not in target.roles and unv_role < guild.me.top_role:
+                if not has_gender and unv_role and unv_role not in target.roles and unv_role < guild.me.top_role:
                     try:
                         await target.add_roles(unv_role, reason="Снятие недопуска: возврат Unverify")
                     except (discord.Forbidden, discord.HTTPException):
@@ -940,6 +986,21 @@ class ActionPanelView(NorisLayout):
         self.confirmation_title: str | None = None
         self.confirmation_body: str | None = None
 
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.caller.id:
+            await send_error_card(interaction, "Нет доступа", "Эта панель открыта другим пользователем.")
+            return False
+        if not interaction.guild or not isinstance(interaction.user, discord.Member):
+            return False
+        if await is_user_quarantined(interaction.guild.id, interaction.user.id):
+            await send_error_card(interaction, "Доступ ограничен", "Вы находитесь в карантине анти-нюка.")
+            return False
+        cfg = await get_mod_config(interaction.guild.id)
+        if not (can_use_support(interaction.user, cfg) or can_use_moderator(interaction.user, cfg)):
+            await send_error_card(interaction, "Доступ закрыт", "У вас больше нет прав стаффа для этой панели.")
+            return False
+        return True
+
     async def build(self):
         self.clear_items()
         member = self.guild.get_member(self.target.id) or self.target
@@ -1004,13 +1065,15 @@ class ActionPanelView(NorisLayout):
             f"- Зашёл на сервер: {joined_str}\n"
             f"- Устройство: {device_str}"
         )
+        denial_status = _fmt_status(PUNISHMENT_DENIAL)
+        denial_line = f"\nНедопуск: {denial_status}" if denial_status != "Нет" else ""
         punish_text = (
             "**Активные наказания:**\n"
             f"Замечание: {_fmt_status(PUNISHMENT_REMARK)}\n"
             f"Текстовый мут: {_fmt_status(PUNISHMENT_CMUTE)}\n"
             f"Голосовой мут: {_fmt_status(PUNISHMENT_VMUTE)}\n"
             f"Предупреждений: {warn_line}\n"
-            f"Блокировка: {_fmt_status(PUNISHMENT_BAN)}"
+            f"Блокировка: {_fmt_status(PUNISHMENT_BAN)}{denial_line}"
         )
 
         removable_types: list[str] = []
@@ -1079,54 +1142,64 @@ class ActionCog(commands.Cog):
 
     @tasks.loop(seconds=15)
     async def expiry_loop(self):
-        now = int(time.time())
-        db = await get_db(MOD_DB)
-        async with db.execute(
-            '''
-            SELECT * FROM active_punishments
-            WHERE active = 1 AND expires_at IS NOT NULL AND expires_at <= ?
-            ''',
-            (now,),
-        ) as cur:
-            expired_rows = [dict(r) for r in await cur.fetchall()]
+        try:
+            now = int(time.time())
+            async with db_session(MOD_DB) as db:
+                await db.execute("BEGIN IMMEDIATE")
+                async with db.execute(
+                    '''
+                    SELECT * FROM active_punishments
+                    WHERE active = 1 AND expires_at IS NOT NULL AND expires_at <= ?
+                    ''',
+                    (now,),
+                ) as cur:
+                    expired_rows = [dict(r) for r in await cur.fetchall()]
 
-        if not expired_rows:
-            await db.close()
-            return
+                if not expired_rows:
+                    await db.commit()
+                    return
 
-        for row in expired_rows:
-            await db.execute("UPDATE active_punishments SET active = 0 WHERE id = ?", (row["id"],))
-        await db.commit()
-        await db.close()
+                for row in expired_rows:
+                    await db.execute("UPDATE active_punishments SET active = 0 WHERE id = ?", (row["id"],))
+                await db.commit()
 
-        for row in expired_rows:
-            guild = self.bot.get_guild(row["guild_id"])
-            if not guild:
-                continue
-            cfg = await get_mod_config(guild.id)
-            ptype = row["punishment_type"]
-            label = PUNISHMENT_LABELS.get(ptype, ptype)
-            role_col = PUNISHMENT_ROLE_COLUMNS.get(ptype)
-            role_id = cfg.get(role_col) if role_col else None
-            role = guild.get_role(role_id) if role_id else None
-
-            member = guild.get_member(row["user_id"])
-            if member and role and role in member.roles and role < guild.me.top_role:
+            for row in expired_rows:
                 try:
-                    await member.remove_roles(role, reason=f"Автоснятие по истечении срока ({label})")
-                except (discord.Forbidden, discord.HTTPException):
-                    pass
+                    guild = self.bot.get_guild(row["guild_id"])
+                    if not guild:
+                        continue
+                    cfg = await get_mod_config(guild.id)
+                    ptype = row["punishment_type"]
+                    label = PUNISHMENT_LABELS.get(ptype, ptype)
+                    role_col = PUNISHMENT_ROLE_COLUMNS.get(ptype)
+                    role_id = cfg.get(role_col) if role_col else None
+                    role = guild.get_role(role_id) if role_id else None
 
-            user_obj = member or self.bot.get_user(row["user_id"])
-            mention = member.mention if member else f"<@{row['user_id']}>"
+                    member = guild.get_member(row["user_id"])
+                    if member and role and role in member.roles and role < guild.me.top_role:
+                        still_active = await has_active_punishment_of_type(guild.id, row["user_id"], ptype)
+                        if not still_active:
+                            try:
+                                await member.remove_roles(role, reason=f"Автоснятие по истечении срока ({label})")
+                            except (discord.Forbidden, discord.HTTPException):
+                                pass
 
-            await send_mod_log(
-                guild=guild,
-                thread_id=_resolve_removal_thread_id(cfg, ptype),
-                card_title=f"Модерация • Истёк срок: {label}",
-                body=f"• **Пользователь:** {mention} (`{row['user_id']}`)\n• **Снято:** Автоматически по таймеру",
-                target_user=user_obj,
-            )
+                    user_obj = member or self.bot.get_user(row["user_id"])
+                    mention = member.mention if member else f"<@{row['user_id']}>"
+
+                    await send_mod_log(
+                        guild=guild,
+                        thread_id=_resolve_removal_thread_id(cfg, ptype),
+                        card_title=f"Модерация • Истёк срок: {label}",
+                        body=f"• **Пользователь:** {mention} (`{row['user_id']}`)\n• **Снято:** Автоматически по таймеру",
+                        target_user=user_obj,
+                    )
+                except Exception:
+                    print(f"[Moderation expiry_loop row error: id={row.get('id')}]")
+                    traceback.print_exc()
+        except Exception:
+            print("[Moderation expiry_loop fatal error]")
+            traceback.print_exc()
 
     @expiry_loop.before_loop
     async def before_expiry_loop(self):
@@ -1135,8 +1208,18 @@ class ActionCog(commands.Cog):
     @app_commands.command(name="action", description="Панель взаимодействия с пользователем (верификация / наказания)")
     @app_commands.describe(user="Выберите пользователя сервера")
     async def action_cmd(self, interaction: discord.Interaction, user: discord.Member):
+        if not interaction.guild or not isinstance(interaction.user, discord.Member):
+            return
+
         if not await safe_defer(interaction, ephemeral=True):
             return
+
+        if await is_user_quarantined(interaction.guild.id, interaction.user.id):
+            return await send_error_card(
+                interaction,
+                "Доступ ограничен",
+                "Вы находитесь в карантине анти-нюка и не можете использовать `/action`.",
+            )
 
         cfg = await get_mod_config(interaction.guild.id)
         if not (can_use_support(interaction.user, cfg) or can_use_moderator(interaction.user, cfg)):

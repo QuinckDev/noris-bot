@@ -45,10 +45,11 @@ async def init_permissions_db():
     await db.close()
 
 
-async def _is_user_quarantined(guild_id: int, user_id: int) -> bool:
+async def is_user_quarantined(guild_id: int, user_id: int) -> bool:
     """Проверяет активный карантин в общей папке data/ (без жёсткой привязки импортов)."""
     if not (DATA_DIR / "antinuke.db").exists():
         return False
+    db = None
     try:
         db = await get_db("antinuke.db")
         async with db.execute(
@@ -56,10 +57,15 @@ async def _is_user_quarantined(guild_id: int, user_id: int) -> bool:
             (guild_id, user_id),
         ) as cur:
             row = await cur.fetchone()
-        await db.close()
         return row is not None
     except sqlite3.OperationalError:
         return False
+    finally:
+        if db is not None:
+            await db.close()
+
+
+_is_user_quarantined = is_user_quarantined
 
 
 async def get_category_permissions(guild_id: int, category: str) -> tuple[list[int], list[int]]:

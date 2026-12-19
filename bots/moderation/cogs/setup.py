@@ -2,7 +2,7 @@ import re
 import discord
 from discord import app_commands
 from discord.ext import commands
-from core.permissions import require_category
+from core.permissions import has_category_access, require_category
 from core.style import NorisLayout, safe_defer, send_error_card
 from bots.moderation.constants import LOG_SLOT_LABELS, LOG_THREAD_SLOTS, ROLE_SLOT_META
 from bots.moderation.db import (
@@ -28,6 +28,8 @@ MOD_SLOTS = [
     ("vmute_role_id", "v.mute (голосовой мут)"),
     ("remark_role_id", "замечание (роль замечания)"),
 ]
+
+STAFF_ACCESS_SLOTS = {"support_role_id", "moderator_role_id"}
 
 
 class SetPunishmentDurationModal(discord.ui.Modal):
@@ -181,7 +183,7 @@ class AssignRoleRow(discord.ui.ActionRow["ModSetupView"]):
                 "Ошибка",
                 "Нельзя выбрать `@everyone` или интеграционную роль бота.",
             )
-        if role >= interaction.guild.me.top_role:
+        if self.view.selected_slot not in STAFF_ACCESS_SLOTS and role >= interaction.guild.me.top_role:
             return await send_error_card(
                 interaction,
                 "Ошибка иерархии",
@@ -300,7 +302,26 @@ class LogButtonsRow(discord.ui.ActionRow["ModSetupView"]):
                 "либо укажи ID веток вручную кнопкой **«Указать ID ветки (поста)»**.",
             )
 
+        posts_to_create = [
+            ("log_ban_thread_id", "Блокировки (ban)", "Ветка логов выдачи и снятия блокировок (`ban`)."),
+            ("log_cmute_thread_id", "Текстовые муты (c.mute)", "Ветка логов текстовых мутов (`c.mute`)."),
+            ("log_vmute_thread_id", "Голосовые муты (v.mute)", "Ветка логов голосовых мутов (`v.mute`)."),
+            ("log_remark_thread_id", "Замечания", "Ветка логов замечаний."),
+            ("log_warn_thread_id", "Предупреждения", "Ветка логов предупреждений."),
+            ("log_verify_thread_id", "Верификации", "Ветка логов пройденных верификаций."),
+            ("log_denial_thread_id", "Недопуски", "Ветка логов недопусков на верификации."),
+            ("log_gender_thread_id", "Смена гендера", "Ветка логов смены гендера модераторами."),
+        ]
+
         cfg = await get_mod_config(guild.id)
+        missing_posts = [item for item in posts_to_create if not cfg.get(item[0])]
+        if not missing_posts:
+            return await send_error_card(
+                interaction,
+                "Уже настроено",
+                "Все основные ветки логов уже привязаны. Чтобы пересоздать какую-то ветку, сначала очисти её.",
+            )
+
         overwrites = {
             guild.default_role: discord.PermissionOverwrite(view_channel=False),
             guild.me: discord.PermissionOverwrite(
@@ -330,21 +351,8 @@ class LogButtonsRow(discord.ui.ActionRow["ModSetupView"]):
                 "Не удалось создать форум-канал. Проверьте права бота («Управление каналами»).",
             )
 
-        posts_to_create = [
-            ("log_ban_thread_id", "Блокировки (ban)", "Ветка логов выдачи и снятия блокировок (`ban`)."),
-            ("log_cmute_thread_id", "Текстовые муты (c.mute)", "Ветка логов текстовых мутов (`c.mute`)."),
-            ("log_vmute_thread_id", "Голосовые муты (v.mute)", "Ветка логов голосовых мутов (`v.mute`)."),
-            ("log_remark_thread_id", "Замечания", "Ветка логов замечаний."),
-            ("log_warn_thread_id", "Предупреждения", "Ветка логов предупреждений."),
-            ("log_verify_thread_id", "Верификации", "Ветка логов пройденных верификаций."),
-            ("log_denial_thread_id", "Недопуски", "Ветка логов недопусков на верификации."),
-            ("log_gender_thread_id", "Смена гендера", "Ветка логов смены гендера модераторами."),
-        ]
-
         updates = {}
-        for col, post_title, starter_text in posts_to_create:
-            if cfg.get(col):
-                continue
+        for col, post_title, starter_text in missing_posts:
             try:
                 created = await forum.create_thread(name=post_title, content=starter_text)
                 updates[col] = created.thread.id
@@ -381,6 +389,17 @@ class ModSetupView(NorisLayout):
         self.tab = "support_roles"
         self.selected_slot = "unverify_role_id"
         self.selected_log_slot = "log_ban_thread_id"
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author.id:
+            await send_error_card(interaction, "Нет доступа", "Эта панель открыта другим пользователем.")
+            return False
+        if not interaction.guild or not isinstance(interaction.user, discord.Member):
+            return False
+        if not await has_category_access(interaction.guild, interaction.user, "moderation"):
+            await send_error_card(interaction, "Нет доступа", "Ваш доступ к `/mod-setup` был отозван.")
+            return False
+        return True
 
     async def build(self):
         self.clear_items()
