@@ -1,7 +1,9 @@
 import time
+from datetime import datetime, timedelta, timezone
 from core.database import db_session
 
 MOD_DB = "moderation.db"
+MSK_TZ = timezone(timedelta(hours=3))
 
 DEFAULT_REMARK_DURATION = 86400   # 1 день
 DEFAULT_WARN_DURATION = 604800    # 7 дней
@@ -48,6 +50,25 @@ ALLOWED_STAFF_STAT_FIELDS = {
     "verbal_warns",
     "voice_seconds",
 }
+
+ALLOWED_STAFF_PROFILE_UPDATE_FIELDS = ALLOWED_STAFF_STAT_FIELDS | {
+    "status",
+    "level",
+    "rating",
+}
+
+
+def get_msk_day_key(ts: float | None = None) -> str:
+    dt = datetime.fromtimestamp(ts, tz=MSK_TZ) if ts is not None else datetime.now(MSK_TZ)
+    return dt.strftime("%Y-%m-%d")
+
+
+def get_current_week_day_keys() -> list[tuple[str, str]]:
+    """Возвращает 7 пар (метка дня недели, YYYY-MM-DD) с Пн по Вс текущей недели по МСК."""
+    labels = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
+    today = datetime.now(MSK_TZ).date()
+    monday = today - timedelta(days=today.weekday())
+    return [(labels[i], (monday + timedelta(days=i)).strftime("%Y-%m-%d")) for i in range(7)]
 
 
 async def init_mod_db():
@@ -131,6 +152,19 @@ async def init_mod_db():
                 voice_seconds INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (guild_id, user_id, branch)
             );
+
+            CREATE TABLE IF NOT EXISTS staff_daily_activity (
+                guild_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                branch TEXT NOT NULL,
+                day_key TEXT NOT NULL,
+                points INTEGER NOT NULL DEFAULT 0,
+                voice_seconds INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (guild_id, user_id, branch, day_key)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_staff_daily_lookup
+            ON staff_daily_activity (guild_id, user_id, branch, day_key);
         ''')
 
         async with db.execute("PRAGMA table_info(mod_config)") as cur:
@@ -201,6 +235,16 @@ async def update_mod_config(guild_id: int, **kwargs):
         await db.commit()
 
 
+async def get_staff_profile(guild_id: int, user_id: int, branch: str) -> dict | None:
+    async with db_session(MOD_DB) as db:
+        async with db.execute(
+            "SELECT * FROM staff_profiles WHERE guild_id = ? AND user_id = ? AND branch = ?",
+            (guild_id, user_id, branch),
+        ) as cur:
+            row = await cur.fetchone()
+    return dict(row) if row else None
+
+
 async def ensure_staff_profile(guild_id: int, user_id: int, branch: str) -> dict:
     async with db_session(MOD_DB) as db:
         await db.execute("BEGIN IMMEDIATE")
@@ -239,16 +283,118 @@ async def ensure_staff_profile(guild_id: int, user_id: int, branch: str) -> dict
         return dict(created)
 
 
+async def update_staff_profile_fields(guild_id: int, user_id: int, branch: str, **kwargs) -> dict:
+    updates = {k: v for k, v in kwargs.items() if k in ALLOWED_STAFF_PROFILE_UPDATE_FIELDS}
+    profile = await ensure_staff_profile(guild_id, user_id, branch)
+    if not updates:
+        return profile
+
+    async with db_session(MOD_DB) as db:
+        set_clause = ", ".join(f"{col} = ?" for col in updates)
+        values = list(updates.values()) + [guild_id, user_id, branch]
+        await db.execute(
+            f"UPDATE staff_profiles SET {set_clause} WHERE guild_id = ? AND user_id = ? AND branch = ?",
+            values,
+        )
+        await db.commit()
+        async with db.execute(
+            "SELECT * FROM staff_profiles WHERE guild_id = ? AND user_id = ? AND branch = ?",
+            (guild_id, user_id, branch),
+        ) as cur:
+            row = await cur.fetchone()
+    return dict(row)
+
+
+async def add_staff_daily_activity(
+    guild_id: int,
+    user_id: int,
+    branch: str,
+    *,
+    points_delta: int = 0,
+    voice_delta: int = 0,
+    day_key: str | None = None,
+):
+    if points_delta == 0 and voice_delta == 0:
+        return
+    key = day_key or get_msk_day_key()
+    async with db_session(MOD_DB) as db:
+        await db.execute(
+            '''
+            INSERT INTO staff_daily_activity (guild_id, user_id, branch, day_key, points, voice_seconds)
+            VALUES (?, ?, ?, ?, MAX(0, ?), MAX(0, ?))
+            ON CONFLICT(guild_id, user_id, branch, day_key) DO UPDATE SET
+                points = MAX(0, points + excluded.points),
+                voice_seconds = MAX(0, voice_seconds + excluded.voice_seconds)
+            ''',
+            (guild_id, user_id, branch, key, points_delta, voice_delta),
+        )
+        await db.commit()
+
+
+async def adjust_staff_daily_points(
+    guild_id: int,
+    user_id: int,
+    branch: str,
+    points_delta: int,
+    day_key: str | None = None,
+):
+    """Корректирует дневные поинты нормы (поддерживает и положительный, и отрицательный сдвиг)."""
+    if points_delta == 0:
+        return
+    key = day_key or get_msk_day_key()
+    async with db_session(MOD_DB) as db:
+        await db.execute(
+            '''
+            INSERT INTO staff_daily_activity (guild_id, user_id, branch, day_key, points, voice_seconds)
+            VALUES (?, ?, ?, ?, MAX(0, ?), 0)
+            ON CONFLICT(guild_id, user_id, branch, day_key) DO UPDATE SET
+                points = MAX(0, points + ?)
+            ''',
+            (guild_id, user_id, branch, key, points_delta, points_delta),
+        )
+        await db.commit()
+
+
+async def get_staff_week_activity(
+    guild_id: int,
+    user_id: int,
+    branch: str,
+    day_keys: list[str],
+) -> dict[str, dict]:
+    if not day_keys:
+        return {}
+    placeholders = ",".join("?" for _ in day_keys)
+    async with db_session(MOD_DB) as db:
+        async with db.execute(
+            f'''
+            SELECT day_key, points, voice_seconds
+            FROM staff_daily_activity
+            WHERE guild_id = ? AND user_id = ? AND branch = ? AND day_key IN ({placeholders})
+            ''',
+            (guild_id, user_id, branch, *day_keys),
+        ) as cur:
+            rows = await cur.fetchall()
+    return {
+        row["day_key"]: {"points": int(row["points"]), "voice_seconds": int(row["voice_seconds"])}
+        for row in rows
+    }
+
+
 async def increment_staff_stat(guild_id: int, user_id: int, branch: str, field: str, delta: int = 1):
-    if field not in ALLOWED_STAFF_STAT_FIELDS:
+    if field not in ALLOWED_STAFF_STAT_FIELDS or delta == 0:
         return
     await ensure_staff_profile(guild_id, user_id, branch)
     async with db_session(MOD_DB) as db:
         await db.execute(
-            f"UPDATE staff_profiles SET {field} = {field} + ? WHERE guild_id = ? AND user_id = ? AND branch = ?",
+            f"UPDATE staff_profiles SET {field} = MAX(0, {field} + ?) WHERE guild_id = ? AND user_id = ? AND branch = ?",
             (delta, guild_id, user_id, branch),
         )
         await db.commit()
+
+    if field == "points":
+        await adjust_staff_daily_points(guild_id, user_id, branch, delta)
+    elif field == "voice_seconds" and delta > 0:
+        await add_staff_daily_activity(guild_id, user_id, branch, voice_delta=delta)
 
 
 async def get_user_active_punishments(guild_id: int, user_id: int) -> list[dict]:
