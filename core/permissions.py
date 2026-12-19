@@ -14,16 +14,24 @@ PERMISSION_CATEGORIES: dict[str, dict[str, str]] = {
         "description": "Доступ к команде /permissions и выдаче прав другим участникам",
     },
     "antinuke": {
-        "label": "Анти-нюк",
-        "description": "Управление защитой сервера и панелью /antinuke",
+        "label": "Анти-нюк (/antinuke, /quarantine)",
+        "description": "Управление защитой сервера, панелью /antinuke и карантином",
     },
     "moderation": {
-        "label": "Модерация (/mod-setup, /mod-manage)",
-        "description": "Доступ к настройке модерации, управлению модераторами и удалению истории",
+        "label": "Настройка модерации (/mod-setup)",
+        "description": "Доступ к настройке ролей, сроков и логов ветки модерации (/mod-setup)",
+    },
+    "mod_manage": {
+        "label": "Управление модераторами (/mod-manage, отпуска)",
+        "description": "Доступ к /mod-manage, одобрению отпусков модерации и удалению истории",
     },
     "support": {
-        "label": "Саппорты (/sup-setup, /sup-manage)",
-        "description": "Доступ к настройке ветки саппортов и управлению саппортами",
+        "label": "Настройка саппортов (/sup-setup)",
+        "description": "Доступ к настройке ролей верификации и логов ветки саппортов (/sup-setup)",
+    },
+    "sup_manage": {
+        "label": "Управление саппортами (/sup-manage, отпуска)",
+        "description": "Доступ к /sup-manage и одобрению отпусков саппортов",
     },
 }
 

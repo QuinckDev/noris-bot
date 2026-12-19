@@ -70,11 +70,13 @@ MOD_LOG_THREAD_SLOTS: list[tuple[str, str]] = [
     ("log_warn_thread_id", "Предупреждения"),
     ("log_gender_thread_id", "Смена гендера"),
     ("log_unpunish_thread_id", "Снятие наказаний (опц., иначе в ветку наказания)"),
+    ("log_mod_vacation_thread_id", "Отчёты на отпуск (канал / ветка)"),
 ]
 
 SUP_LOG_THREAD_SLOTS: list[tuple[str, str]] = [
     ("log_verify_thread_id", "Верификации (Парень / Девушка)"),
     ("log_denial_thread_id", "Недопуски"),
+    ("log_sup_vacation_thread_id", "Отчёты на отпуск (канал / ветка)"),
 ]
 
 LOG_THREAD_SLOTS: list[tuple[str, str]] = MOD_LOG_THREAD_SLOTS + SUP_LOG_THREAD_SLOTS

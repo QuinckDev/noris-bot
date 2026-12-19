@@ -16,7 +16,7 @@ def fmt_role(guild: discord.Guild, role_id: int | None, *, warn_hierarchy: bool 
     return role.mention
 
 
-def fmt_thread(guild: discord.Guild, thread_id: int | None, empty_label: str = "`Не задана`") -> str:
+def fmt_thread(guild: discord.Guild, thread_id: int | None, empty_label: str = "`Не задан`") -> str:
     if not thread_id:
         return empty_label
     ch = guild.get_channel_or_thread(thread_id)
@@ -53,9 +53,9 @@ class SetPunishmentDurationModal(discord.ui.Modal):
         await self.panel.refresh(interaction)
 
 
-class SetLogThreadModal(discord.ui.Modal, title="Указать ID ветки (поста форума)"):
+class SetLogThreadModal(discord.ui.Modal, title="Указать ID канала или ветки"):
     thread_input = discord.ui.TextInput(
-        label="ID ветки форума (или ссылка на пост)",
+        label="ID текстового канала / ветки форума (или ссылка)",
         placeholder="Например: 1312345678901234567",
         max_length=120,
     )
@@ -73,7 +73,7 @@ class SetLogThreadModal(discord.ui.Modal, title="Указать ID ветки (�
             return await send_error_card(
                 interaction,
                 "Неверный ID",
-                "Укажи корректный числовой **ID ветки (поста форума)** или ссылку на пост.",
+                "Укажи корректный числовой **ID канала или ветки (поста форума)** либо ссылку на них.",
             )
 
         target_id = int(matches[-1])
@@ -88,15 +88,15 @@ class SetLogThreadModal(discord.ui.Modal, title="Указать ID ветки (�
         if channel is None or getattr(channel, "guild", None) != guild:
             return await send_error_card(
                 interaction,
-                "Ветка не найдена",
-                f"Ветка или канал с ID `{target_id}` не найдены на этом сервере, либо у бота нет к ним доступа.",
+                "Канал / ветка не найдены",
+                f"Канал или ветка с ID `{target_id}` не найдены на этом сервере, либо у бота нет к ним доступа.",
             )
 
         if not isinstance(channel, (discord.Thread, discord.TextChannel)):
             return await send_error_card(
                 interaction,
                 "Неверный тип канала",
-                "Укажи **ID самого поста (ветки)** внутри форума, а не ID родительского форум-канала.",
+                "Укажи **ID текстового канала** или **ID поста (ветки)** внутри форума (не родительский форум-канал).",
             )
 
         await update_mod_config(guild.id, **{self.panel.selected_log_slot: channel.id})

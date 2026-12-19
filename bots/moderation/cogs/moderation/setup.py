@@ -37,7 +37,7 @@ class ModSetupTabRow(discord.ui.ActionRow["ModSetupView"]):
                 default=(current_tab == "mod_roles"),
             ),
             discord.SelectOption(
-                label="2. Ветки логов модерации",
+                label="2. Ветки логов и отпусков модерации",
                 value="logs",
                 default=(current_tab == "logs"),
             ),
@@ -160,7 +160,7 @@ class ModLogSlotSelectRow(discord.ui.ActionRow["ModSetupView"]):
             discord.SelectOption(label=label, value=key, default=(key == current_slot))
             for key, label in MOD_LOG_THREAD_SLOTS
         ]
-        sel = discord.ui.Select(placeholder="Выберите тип лога модерации...", options=options)
+        sel = discord.ui.Select(placeholder="Выберите тип лога / отчёта модерации...", options=options)
         sel.callback = self.on_log_slot
         self.add_item(sel)
 
@@ -172,11 +172,11 @@ class ModLogSlotSelectRow(discord.ui.ActionRow["ModSetupView"]):
 
 
 class ModLogButtonsRow(discord.ui.ActionRow["ModSetupView"]):
-    @discord.ui.button(label="Указать ID ветки (поста)", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label="Указать ID канала / ветки", style=discord.ButtonStyle.secondary)
     async def set_thread_id_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.send_modal(SetLogThreadModal(self.view))
 
-    @discord.ui.button(label="Очистить ветку", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label="Очистить", style=discord.ButtonStyle.secondary)
     async def clear_thread_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not await safe_defer(interaction):
             return
@@ -194,7 +194,7 @@ class ModLogButtonsRow(discord.ui.ActionRow["ModSetupView"]):
                 interaction,
                 "Требуется Сообщество (Community)",
                 "Для автосоздания форума включи режим Сообщества в настройках сервера Discord, "
-                "либо укажи ID веток вручную кнопкой **«Указать ID ветки (поста)»**.",
+                "либо укажи ID каналов/веток вручную кнопкой **«Указать ID канала / ветки»**.",
             )
 
         posts_to_create = [
@@ -204,6 +204,7 @@ class ModLogButtonsRow(discord.ui.ActionRow["ModSetupView"]):
             ("log_remark_thread_id", "Замечания", "Ветка логов замечаний."),
             ("log_warn_thread_id", "Предупреждения", "Ветка логов предупреждений."),
             ("log_gender_thread_id", "Смена гендера", "Ветка логов смены гендера модераторами."),
+            ("log_mod_vacation_thread_id", "Отчёты на отпуск (Moderation)", "Ветка запросов на отпуск от модераторов (`/mod-vacation`)."),
         ]
 
         cfg = await get_mod_config(guild.id)
@@ -212,7 +213,7 @@ class ModLogButtonsRow(discord.ui.ActionRow["ModSetupView"]):
             return await send_error_card(
                 interaction,
                 "Уже настроено",
-                "Все ветки логов модерации уже привязаны. Чтобы пересоздать какую-то ветку, сначала очисти её.",
+                "Все основные ветки модерации уже привязаны. Чтобы пересоздать какую-то ветку, сначала очисти её.",
             )
 
         overwrites = {
@@ -234,7 +235,7 @@ class ModLogButtonsRow(discord.ui.ActionRow["ModSetupView"]):
             forum = await guild.create_forum(
                 name="логи-модерации",
                 overwrites=overwrites,
-                topic="Форум логов ветки модерации • Noris",
+                topic="Форум логов и отпусков ветки модерации • Noris",
             )
         except (discord.Forbidden, discord.HTTPException):
             return await send_error_card(
@@ -306,15 +307,16 @@ class ModSetupView(NorisLayout):
         else:
             active_log_label = LOG_SLOT_LABELS.get(self.selected_log_slot, "—")
             body = (
-                f"**Редактируемая ветка:** `{active_log_label}`\n\n"
+                f"**Редактируемый канал / ветка:** `{active_log_label}`\n\n"
                 f"• **Блокировки (`ban`):** {fmt_thread(self.guild, cfg.get('log_ban_thread_id'))}\n"
                 f"• **Текстовые муты (`c.mute`):** {fmt_thread(self.guild, cfg.get('log_cmute_thread_id'))}\n"
                 f"• **Голосовые муты (`v.mute`):** {fmt_thread(self.guild, cfg.get('log_vmute_thread_id'))}\n"
                 f"• **Замечания:** {fmt_thread(self.guild, cfg.get('log_remark_thread_id'))}\n"
                 f"• **Предупреждения:** {fmt_thread(self.guild, cfg.get('log_warn_thread_id'))}\n"
                 f"• **Смена гендера:** {fmt_thread(self.guild, cfg.get('log_gender_thread_id'))}\n"
-                f"• **Снятие наказаний:** {fmt_thread(self.guild, cfg.get('log_unpunish_thread_id'), '`В ветку самого наказания`')}\n\n"
-                "-# Логи отправляются комментариями в указанные посты форума."
+                f"• **Снятие наказаний:** {fmt_thread(self.guild, cfg.get('log_unpunish_thread_id'), '`В ветку самого наказания`')}\n"
+                f"• **Отчёты на отпуск (`/mod-vacation`):** {fmt_thread(self.guild, cfg.get('log_mod_vacation_thread_id'))}\n\n"
+                "-# Можно указать ID как текстового канала, так и поста (ветки) форума."
             )
             rows.extend([
                 ModLogSlotSelectRow(self.selected_log_slot),
@@ -338,7 +340,7 @@ class ModSetupCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
 
-    @app_commands.command(name="mod-setup", description="Настройка ролей, сроков и логов ветки модерации • Noris")
+    @app_commands.command(name="mod-setup", description="Настройка ролей, сроков, логов и отпусков модерации • Noris")
     @require_category("moderation")
     async def mod_setup_cmd(self, interaction: discord.Interaction):
         if not await safe_defer(interaction, ephemeral=True):

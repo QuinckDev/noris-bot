@@ -10,9 +10,9 @@ class ModManageCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
 
-    @app_commands.command(name="mod-manage", description="Управление модератором (поставить/снять с ветки, профиль)")
+    @app_commands.command(name="mod-manage", description="Управление модератором (должность, валюта, выговоры)")
     @app_commands.describe(user="Пользователь сервера")
-    @require_category("moderation")
+    @require_category("mod_manage")
     async def mod_manage_cmd(self, interaction: discord.Interaction, user: discord.Member):
         await handle_manage_command(interaction, user, BRANCH_MODERATION)
 

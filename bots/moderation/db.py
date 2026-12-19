@@ -28,6 +28,8 @@ CONFIG_COLUMNS = {
     "log_denial_thread_id",
     "log_gender_thread_id",
     "log_unpunish_thread_id",
+    "log_mod_vacation_thread_id",
+    "log_sup_vacation_thread_id",
     "remark_duration_seconds",
     "warn_duration_seconds",
 }
@@ -95,6 +97,8 @@ async def init_mod_db():
                 log_denial_thread_id INTEGER,
                 log_gender_thread_id INTEGER,
                 log_unpunish_thread_id INTEGER,
+                log_mod_vacation_thread_id INTEGER,
+                log_sup_vacation_thread_id INTEGER,
                 remark_duration_seconds INTEGER DEFAULT 86400,
                 warn_duration_seconds INTEGER DEFAULT 604800
             );
@@ -165,6 +169,29 @@ async def init_mod_db():
 
             CREATE INDEX IF NOT EXISTS idx_staff_daily_lookup
             ON staff_daily_activity (guild_id, user_id, branch, day_key);
+
+            CREATE TABLE IF NOT EXISTS staff_vacations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                guild_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                branch TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                duration_seconds INTEGER NOT NULL,
+                requested_at INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                reviewed_by INTEGER,
+                reviewed_at INTEGER,
+                starts_at INTEGER,
+                ends_at INTEGER,
+                message_id INTEGER,
+                channel_id INTEGER
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_vacations_lookup
+            ON staff_vacations (guild_id, user_id, branch, status);
+
+            CREATE INDEX IF NOT EXISTS idx_vacations_expiry
+            ON staff_vacations (status, ends_at);
         ''')
 
         async with db.execute("PRAGMA table_info(mod_config)") as cur:
@@ -396,6 +423,181 @@ async def increment_staff_stat(guild_id: int, user_id: int, branch: str, field: 
     elif field == "voice_seconds" and delta > 0:
         await add_staff_daily_activity(guild_id, user_id, branch, voice_delta=delta)
 
+
+# ------------------------------------------------------------------------------
+# Vacations CRUD
+# ------------------------------------------------------------------------------
+
+async def create_vacation_request(
+    guild_id: int,
+    user_id: int,
+    branch: str,
+    reason: str,
+    duration_seconds: int,
+) -> int:
+    now = int(time.time())
+    async with db_session(MOD_DB) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        cur = await db.execute(
+            '''
+            INSERT INTO staff_vacations (
+                guild_id, user_id, branch, reason, duration_seconds, requested_at, status
+            )
+            VALUES (?, ?, ?, ?, ?, ?, 'pending')
+            ''',
+            (guild_id, user_id, branch, reason, duration_seconds, now),
+        )
+        vac_id = int(cur.lastrowid)
+        await db.commit()
+        return vac_id
+
+
+async def set_vacation_message(vacation_id: int, channel_id: int, message_id: int):
+    async with db_session(MOD_DB) as db:
+        await db.execute(
+            "UPDATE staff_vacations SET channel_id = ?, message_id = ? WHERE id = ?",
+            (channel_id, message_id, vacation_id),
+        )
+        await db.commit()
+
+
+async def get_vacation_by_id(vacation_id: int) -> dict | None:
+    async with db_session(MOD_DB) as db:
+        async with db.execute("SELECT * FROM staff_vacations WHERE id = ?", (vacation_id,)) as cur:
+            row = await cur.fetchone()
+    return dict(row) if row else None
+
+
+async def get_active_or_pending_vacation(guild_id: int, user_id: int, branch: str) -> dict | None:
+    now = int(time.time())
+    async with db_session(MOD_DB) as db:
+        async with db.execute(
+            '''
+            SELECT * FROM staff_vacations
+            WHERE guild_id = ? AND user_id = ? AND branch = ?
+              AND (status = 'pending' OR (status = 'approved' AND (ends_at IS NULL OR ends_at > ?)))
+            ORDER BY id DESC LIMIT 1
+            ''',
+            (guild_id, user_id, branch, now),
+        ) as cur:
+            row = await cur.fetchone()
+    return dict(row) if row else None
+
+
+async def get_active_approved_vacation(guild_id: int, user_id: int, branch: str) -> dict | None:
+    now = int(time.time())
+    async with db_session(MOD_DB) as db:
+        async with db.execute(
+            '''
+            SELECT * FROM staff_vacations
+            WHERE guild_id = ? AND user_id = ? AND branch = ?
+              AND status = 'approved' AND (ends_at IS NULL OR ends_at > ?)
+            ORDER BY id DESC LIMIT 1
+            ''',
+            (guild_id, user_id, branch, now),
+        ) as cur:
+            row = await cur.fetchone()
+    return dict(row) if row else None
+
+
+async def decide_vacation_request(
+    vacation_id: int,
+    *,
+    approve: bool,
+    reviewer_id: int,
+) -> dict | None:
+    """Атомарно одобряет или отклоняет заявку со статусом pending. Возвращает обновлённую запись или None."""
+    now = int(time.time())
+    async with db_session(MOD_DB) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        async with db.execute(
+            "SELECT * FROM staff_vacations WHERE id = ? AND status = 'pending'",
+            (vacation_id,),
+        ) as cur:
+            row = await cur.fetchone()
+
+        if not row:
+            await db.commit()
+            return None
+
+        if approve:
+            ends_at = now + int(row["duration_seconds"])
+            await db.execute(
+                '''
+                UPDATE staff_vacations
+                SET status = 'approved', reviewed_by = ?, reviewed_at = ?, starts_at = ?, ends_at = ?
+                WHERE id = ?
+                ''',
+                (reviewer_id, now, now, ends_at, vacation_id),
+            )
+            await db.execute(
+                '''
+                UPDATE staff_profiles
+                SET status = 'В отпуске'
+                WHERE guild_id = ? AND user_id = ? AND branch = ?
+                ''',
+                (row["guild_id"], row["user_id"], row["branch"]),
+            )
+        else:
+            await db.execute(
+                '''
+                UPDATE staff_vacations
+                SET status = 'rejected', reviewed_by = ?, reviewed_at = ?
+                WHERE id = ?
+                ''',
+                (reviewer_id, now, vacation_id),
+            )
+
+        await db.commit()
+        async with db.execute("SELECT * FROM staff_vacations WHERE id = ?", (vacation_id,)) as cur:
+            updated = await cur.fetchone()
+        return dict(updated) if updated else None
+
+
+async def end_active_vacations_for_user(guild_id: int, user_id: int, branch: str) -> int:
+    """Завершает все активные/ожидающие отпуска сотрудника ветки (при снятии с должности или досрочном закрытии)."""
+    async with db_session(MOD_DB) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        cur = await db.execute(
+            '''
+            UPDATE staff_vacations
+            SET status = 'ended'
+            WHERE guild_id = ? AND user_id = ? AND branch = ? AND status IN ('pending', 'approved')
+            ''',
+            (guild_id, user_id, branch),
+        )
+        changed = cur.rowcount or 0
+        await db.commit()
+        return changed
+
+
+async def pop_expired_approved_vacations() -> list[dict]:
+    """Находит истёкшие одобренные отпуска и помечает их как ended."""
+    now = int(time.time())
+    async with db_session(MOD_DB) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        async with db.execute(
+            '''
+            SELECT * FROM staff_vacations
+            WHERE status = 'approved' AND ends_at IS NOT NULL AND ends_at <= ?
+            ''',
+            (now,),
+        ) as cur:
+            rows = [dict(r) for r in await cur.fetchall()]
+
+        if not rows:
+            await db.commit()
+            return []
+
+        for row in rows:
+            await db.execute("UPDATE staff_vacations SET status = 'ended' WHERE id = ?", (row["id"],))
+        await db.commit()
+        return rows
+
+
+# ------------------------------------------------------------------------------
+# Punishments CRUD
+# ------------------------------------------------------------------------------
 
 async def get_user_active_punishments(guild_id: int, user_id: int) -> list[dict]:
     async with db_session(MOD_DB) as db:

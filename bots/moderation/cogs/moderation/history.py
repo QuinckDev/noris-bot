@@ -71,11 +71,15 @@ class HistoryDeleteSelectRow(discord.ui.ActionRow["HistoryView"]):
         if not guild or not isinstance(interaction.user, discord.Member):
             return
 
-        if not await has_category_access(guild, interaction.user, "moderation"):
+        can_del = (
+            await has_category_access(guild, interaction.user, "mod_manage")
+            or await has_category_access(guild, interaction.user, "moderation")
+        )
+        if not can_del:
             return await send_error_card(
                 interaction,
                 "Нет доступа",
-                "Удалять записи из истории могут только пользователи с доступом к категории **Модерация** (`/permissions`).",
+                "Удалять записи из истории могут только пользователи с доступом к **Управлению модераторами** (`/permissions`).",
             )
 
         punishment_id = int(interaction.data["values"][0])
@@ -316,8 +320,9 @@ class HistoryCog(commands.Cog):
 
         cfg = await get_mod_config(interaction.guild.id)
         is_quarantined = await is_user_quarantined(interaction.guild.id, interaction.user.id)
-        can_delete = (not is_quarantined) and await has_category_access(
-            interaction.guild, interaction.user, "moderation"
+        can_delete = (not is_quarantined) and (
+            await has_category_access(interaction.guild, interaction.user, "mod_manage")
+            or await has_category_access(interaction.guild, interaction.user, "moderation")
         )
         is_staff = (not is_quarantined) and (
             can_delete

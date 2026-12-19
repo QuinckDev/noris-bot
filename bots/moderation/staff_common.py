@@ -1,10 +1,12 @@
 import time
 import discord
-from core.permissions import has_category_access, is_user_quarantined
+from core.permissions import has_category_access
 from core.style import NorisLayout, safe_defer, send_error_card
 from bots.moderation.constants import BRANCH_MODERATION, BRANCH_SUPPORT
 from bots.moderation.db import (
+    end_active_vacations_for_user,
     ensure_staff_profile,
+    get_active_approved_vacation,
     get_current_week_day_keys,
     get_mod_config,
     get_staff_profile,
@@ -17,22 +19,26 @@ BRANCH_META: dict[str, dict[str, str]] = {
     BRANCH_MODERATION: {
         "title": "Moderator",
         "branch_ru": "Модерация",
+        "stats_heading": "Статистика модератора:",
         "code": "MID",
         "role_col": "moderator_role_id",
         "setup_cmd": "/mod-setup",
-        "permission_cat": "moderation",
+        "vacation_log_col": "log_mod_vacation_thread_id",
+        "setup_perm": "moderation",
+        "manage_perm": "mod_manage",
     },
     BRANCH_SUPPORT: {
         "title": "Support",
         "branch_ru": "Саппорты",
+        "stats_heading": "Статистика саппорта:",
         "code": "SID",
         "role_col": "support_role_id",
         "setup_cmd": "/sup-setup",
-        "permission_cat": "support",
+        "vacation_log_col": "log_sup_vacation_thread_id",
+        "setup_perm": "support",
+        "manage_perm": "sup_manage",
     },
 }
-
-STAFF_STATUSES = ["Активен", "Неактивен", "В отпуске"]
 
 STATUS_BADGES = {
     "Активен": "🟢 Активен",
@@ -53,6 +59,40 @@ def member_has_branch_role(member: discord.Member, cfg: dict, branch: str) -> bo
     role_col = BRANCH_META[branch]["role_col"]
     role_id = cfg.get(role_col)
     return bool(role_id and any(r.id == role_id for r in member.roles))
+
+
+async def resolve_staff_status(
+    guild_id: int,
+    user_id: int,
+    branch: str,
+    *,
+    has_role: bool,
+    profile: dict | None = None,
+) -> tuple[str, str, dict | None]:
+    """
+    Автоматически определяет статус сотрудника:
+    - Если стоит на ветке и есть одобренный активный отпуск -> 'В отпуске'
+    - Иначе если стоит на ветке -> 'Активен'
+    - Иначе -> 'Неактивен'
+    Возвращает (status_raw, status_display, active_vacation_or_None).
+    """
+    active_vac = await get_active_approved_vacation(guild_id, user_id, branch) if has_role else None
+    if has_role and active_vac:
+        status_raw = "В отпуске"
+        ends_at = active_vac.get("ends_at")
+        ends_suffix = f" (до <t:{int(ends_at)}:f>)" if ends_at else ""
+        status_display = f"{STATUS_BADGES[status_raw]}{ends_suffix}"
+    elif has_role:
+        status_raw = "Активен"
+        status_display = STATUS_BADGES[status_raw]
+    else:
+        status_raw = "Неактивен"
+        status_display = STATUS_BADGES[status_raw]
+
+    if profile is not None and profile.get("status") != status_raw:
+        await update_staff_profile_fields(guild_id, user_id, branch, status=status_raw)
+
+    return status_raw, status_display, active_vac
 
 
 def _format_calendar_block(branch: str, week_pairs: list[tuple[str, str]], activity_map: dict[str, dict]) -> str:
@@ -84,21 +124,27 @@ async def build_staff_profile_view(
     *,
     has_role: bool = True,
 ) -> NorisLayout:
-    """Строит чистую карточку профиля стаффа на Discord Components V2 (без кнопок и без устников)."""
+    """Чистая карточка профиля стаффа на Discord Components V2 (без кнопок и с автостатусом)."""
     meta = BRANCH_META[branch]
     now = int(time.time())
     joined_at = int(profile.get("joined_at") or now)
     days_on_branch = max(0, (now - joined_at) // 86400)
     staff_num = int(profile.get("staff_number") or 0)
-    status_raw = str(profile.get("status") or "Неактивен")
-    status_display = STATUS_BADGES.get(status_raw, status_raw)
     voice_str = format_voice_short(int(profile.get("voice_seconds") or 0))
+
+    _, status_display, _ = await resolve_staff_status(
+        guild.id,
+        target.id,
+        branch,
+        has_role=has_role,
+        profile=profile,
+    )
 
     week_pairs = get_current_week_day_keys()
     activity_map = await get_staff_week_activity(guild.id, target.id, branch, [dk for _, dk in week_pairs])
     calendar_block = _format_calendar_block(branch, week_pairs, activity_map)
 
-    role_note = "" if has_role else "\n-# ⚠️ Роль ветки сейчас отсутствует у пользователя (архивный профиль)"
+    role_note = "" if has_role else "\n-# ⚠️ Пользователь сейчас не состоит на ветке (архивный профиль)"
 
     header_text = (
         f"### Noris • Профиль {meta['title']}\n"
@@ -169,10 +215,7 @@ async def handle_profile_command(
     cfg = await get_mod_config(guild.id)
     member = guild.get_member(target.id)
     has_role = bool(member and member_has_branch_role(member, cfg, branch))
-
     meta = BRANCH_META[branch]
-    is_quarantined = await is_user_quarantined(guild.id, interaction.user.id)
-    can_manage = (not is_quarantined) and await has_category_access(guild, interaction.user, meta["permission_cat"])
 
     profile = await get_staff_profile(guild.id, target.id, branch)
     if profile is None:
@@ -185,7 +228,6 @@ async def handle_profile_command(
                 f"У пользователя {target.mention} нет роли **{meta['title']}** и сохранённого профиля в этой ветке.",
             )
 
-    # Подхватим накопленный онлайн из трекера войса, если ког загружен
     voice_cog = bot.get_cog("StaffVoiceTrackerCog")
     if member and has_role and voice_cog is not None and hasattr(voice_cog, "flush_single_member"):
         await voice_cog.flush_single_member(guild, member)
@@ -205,120 +247,35 @@ async def handle_profile_command(
 # Staff Management UI (Components V2) — /mod-manage и /sup-manage
 # ==============================================================================
 
-class ManageStaffModal(discord.ui.Modal):
-    def __init__(self, panel: "StaffManagePanelView", mode: str, current_profile: dict):
+class ManageCurrencyModal(discord.ui.Modal, title="Управление валютой"):
+    def __init__(self, panel: "StaffManagePanelView", current_profile: dict):
+        super().__init__()
         self.panel = panel
-        self.mode = mode
+        self.is_mod = panel.branch == BRANCH_MODERATION
 
-        if mode == "economy":
-            title = "Поинты и зарплата" if panel.branch == BRANCH_MODERATION else "Уровень, SupCoins и ЗП"
-        elif mode == "warns":
-            title = "Управление выговорами"
-        else:
-            title = "Счётчики активности"
-
-        super().__init__(title=title)
-
-        if mode == "economy":
-            if panel.branch == BRANCH_MODERATION:
-                self.f_points = discord.ui.TextInput(
-                    label="Поинты (+50, -20 или новое число)",
-                    placeholder="Оставьте пустым, чтобы не менять",
-                    required=False,
-                    max_length=16,
-                )
-                self.f_salary = discord.ui.TextInput(
-                    label="Зарплата (новое значение)",
-                    default=str(current_profile.get("salary", 0)),
-                    required=False,
-                    max_length=16,
-                )
-                self.add_item(self.f_points)
-                self.add_item(self.f_salary)
-            else:
-                self.f_level = discord.ui.TextInput(
-                    label="Уровень (целое число >= 1)",
-                    default=str(current_profile.get("level", 1)),
-                    required=False,
-                    max_length=8,
-                )
-                self.f_supcoins = discord.ui.TextInput(
-                    label="SupCoins (+10, -5 или новое число)",
-                    placeholder="Оставьте пустым, чтобы не менять",
-                    required=False,
-                    max_length=16,
-                )
-                self.f_rating = discord.ui.TextInput(
-                    label="Рейтинг (от 0.0 до 5.0)",
-                    default=f"{float(current_profile.get('rating', 5.0)):.1f}",
-                    required=False,
-                    max_length=8,
-                )
-                self.f_salary = discord.ui.TextInput(
-                    label="Зарплата (новое значение)",
-                    default=str(current_profile.get("salary", 0)),
-                    required=False,
-                    max_length=16,
-                )
-                self.add_item(self.f_level)
-                self.add_item(self.f_supcoins)
-                self.add_item(self.f_rating)
-                self.add_item(self.f_salary)
-
-        elif mode == "warns":
-            self.f_warns = discord.ui.TextInput(
-                label="Выговоры (от 0 до 3)",
-                default=str(current_profile.get("warns", 0)),
-                required=True,
-                max_length=4,
+        if self.is_mod:
+            self.f_primary = discord.ui.TextInput(
+                label="Поинты (+50, -20 или новое число)",
+                placeholder=f"Текущее значение: {current_profile.get('points', 0)} (пусто = без изменений)",
+                required=False,
+                max_length=16,
             )
-            self.add_item(self.f_warns)
-
         else:
-            if panel.branch == BRANCH_MODERATION:
-                self.f_calls = discord.ui.TextInput(
-                    label="Принято вызовов",
-                    default=str(current_profile.get("calls_count", 0)),
-                    required=True,
-                    max_length=10,
-                )
-                self.f_reports = discord.ui.TextInput(
-                    label="Принято репортов",
-                    default=str(current_profile.get("reports_count", 0)),
-                    required=True,
-                    max_length=10,
-                )
-                self.f_susp = discord.ui.TextInput(
-                    label="Выдано отстранений",
-                    default=str(current_profile.get("suspensions_count", 0)),
-                    required=True,
-                    max_length=10,
-                )
-                self.add_item(self.f_calls)
-                self.add_item(self.f_reports)
-                self.add_item(self.f_susp)
-            else:
-                self.f_tickets = discord.ui.TextInput(
-                    label="Принятые тикеты",
-                    default=str(current_profile.get("tickets_count", 0)),
-                    required=True,
-                    max_length=10,
-                )
-                self.f_verif = discord.ui.TextInput(
-                    label="Верификации",
-                    default=str(current_profile.get("verifications_count", 0)),
-                    required=True,
-                    max_length=10,
-                )
-                self.f_denials = discord.ui.TextInput(
-                    label="Недопуски",
-                    default=str(current_profile.get("denials_count", 0)),
-                    required=True,
-                    max_length=10,
-                )
-                self.add_item(self.f_tickets)
-                self.add_item(self.f_verif)
-                self.add_item(self.f_denials)
+            self.f_primary = discord.ui.TextInput(
+                label="SupCoins (+50, -20 или новое число)",
+                placeholder=f"Текущее значение: {current_profile.get('supcoins', 0)} (пусто = без изменений)",
+                required=False,
+                max_length=16,
+            )
+
+        self.f_salary = discord.ui.TextInput(
+            label="Зарплата (+500, -100 или новое число)",
+            placeholder=f"Текущее значение: {current_profile.get('salary', 0)} (пусто = без изменений)",
+            required=False,
+            max_length=16,
+        )
+        self.add_item(self.f_primary)
+        self.add_item(self.f_salary)
 
     async def on_submit(self, interaction: discord.Interaction):
         if not await safe_defer(interaction):
@@ -329,114 +286,83 @@ class ManageStaffModal(discord.ui.Modal):
             return
 
         meta = BRANCH_META[self.panel.branch]
-        if not await has_category_access(guild, interaction.user, meta["permission_cat"]):
+        if not await has_category_access(guild, interaction.user, meta["manage_perm"]):
             return await send_error_card(interaction, "Нет доступа", "Ваш доступ к управлению веткой отозван.")
 
         branch = self.panel.branch
         target_id = self.panel.target.id
-        updates: dict[str, int | float | str] = {}
+        primary_field = "points" if self.is_mod else "supcoins"
+        primary_label = "Поинты" if self.is_mod else "SupCoins"
+
+        raw_primary = self.f_primary.value.strip()
+        raw_salary = self.f_salary.value.strip()
+        if not raw_primary and not raw_salary:
+            return await self.panel.refresh(interaction)
+
+        updates: dict[str, int] = {}
+        deltas: list[tuple[str, int]] = []
 
         try:
-            if self.mode == "economy":
-                if branch == BRANCH_MODERATION:
-                    raw_pts = self.f_points.value.strip()
-                    if raw_pts:
-                        if raw_pts.startswith(("+", "-")):
-                            await increment_staff_stat(guild.id, target_id, branch, "points", int(raw_pts))
-                        else:
-                            val = int(raw_pts)
-                            if val < 0:
-                                raise ValueError("Поинты не могут быть отрицательными.")
-                            updates["points"] = val
-
-                    raw_sal = self.f_salary.value.strip()
-                    if raw_sal:
-                        sal = int(raw_sal)
-                        if sal < 0:
-                            raise ValueError("Зарплата не может быть отрицательной.")
-                        updates["salary"] = sal
+            if raw_primary:
+                if raw_primary.startswith(("+", "-")):
+                    deltas.append((primary_field, int(raw_primary)))
                 else:
-                    raw_lvl = self.f_level.value.strip()
-                    if raw_lvl:
-                        lvl = int(raw_lvl)
-                        if lvl < 1:
-                            raise ValueError("Уровень должен быть >= 1.")
-                        updates["level"] = lvl
+                    val = int(raw_primary)
+                    if val < 0:
+                        raise ValueError(f"{primary_label} не могут быть отрицательными.")
+                    updates[primary_field] = val
 
-                    raw_sc = self.f_supcoins.value.strip()
-                    if raw_sc:
-                        if raw_sc.startswith(("+", "-")):
-                            await increment_staff_stat(guild.id, target_id, branch, "supcoins", int(raw_sc))
-                        else:
-                            sc = int(raw_sc)
-                            if sc < 0:
-                                raise ValueError("SupCoins не могут быть отрицательными.")
-                            updates["supcoins"] = sc
-
-                    raw_rat = self.f_rating.value.strip().replace(",", ".")
-                    if raw_rat:
-                        rat = round(float(raw_rat), 1)
-                        if not (0.0 <= rat <= 5.0):
-                            raise ValueError("Рейтинг должен быть от 0.0 до 5.0.")
-                        updates["rating"] = rat
-
-                    raw_sal = self.f_salary.value.strip()
-                    if raw_sal:
-                        sal = int(raw_sal)
-                        if sal < 0:
-                            raise ValueError("Зарплата не может быть отрицательной.")
-                        updates["salary"] = sal
-
-            elif self.mode == "warns":
-                warns = int(self.f_warns.value.strip())
-                if not (0 <= warns <= 3):
-                    raise ValueError("Выговоры должны быть в диапазоне от 0 до 3.")
-                updates["warns"] = warns
-
-            else:
-                if branch == BRANCH_MODERATION:
-                    calls = int(self.f_calls.value.strip())
-                    reports = int(self.f_reports.value.strip())
-                    susp = int(self.f_susp.value.strip())
-                    if min(calls, reports, susp) < 0:
-                        raise ValueError("Счётчики не могут быть отрицательными.")
-                    updates["calls_count"] = calls
-                    updates["reports_count"] = reports
-                    updates["suspensions_count"] = susp
+            if raw_salary:
+                if raw_salary.startswith(("+", "-")):
+                    deltas.append(("salary", int(raw_salary)))
                 else:
-                    tickets = int(self.f_tickets.value.strip())
-                    verif = int(self.f_verif.value.strip())
-                    denials = int(self.f_denials.value.strip())
-                    if min(tickets, verif, denials) < 0:
-                        raise ValueError("Счётчики не могут быть отрицательными.")
-                    updates["tickets_count"] = tickets
-                    updates["verifications_count"] = verif
-                    updates["denials_count"] = denials
+                    sal = int(raw_salary)
+                    if sal < 0:
+                        raise ValueError("Зарплата не может быть отрицательной.")
+                    updates["salary"] = sal
         except ValueError as exc:
             return await send_error_card(
                 interaction,
                 "Некорректное значение",
-                str(exc) if str(exc) else "Проверьте правильность введённых чисел.",
+                str(exc) if str(exc) else "Укажите целое число (например `100`, `+50` или `-20`).",
             )
 
+        for field, delta in deltas:
+            await increment_staff_stat(guild.id, target_id, branch, field, delta)
         if updates:
             await update_staff_profile_fields(guild.id, target_id, branch, **updates)
 
-        self.panel.notice = "Данные профиля успешно обновлены."
+        self.panel.notice = "Баланс валюты обновлён."
         await self.panel.refresh(interaction)
 
 
-class PutOnBranchRow(discord.ui.ActionRow["StaffManagePanelView"]):
-    def __init__(self, branch_title: str):
+class ManagePrimaryRow(discord.ui.ActionRow["StaffManagePanelView"]):
+    def __init__(self, *, on_branch: bool, has_archive: bool):
         super().__init__()
-        btn = discord.ui.Button(
-            label=f"Поставить на ветку ({branch_title})",
-            style=discord.ButtonStyle.success,
-        )
-        btn.callback = self.on_put_on_branch
-        self.add_item(btn)
+        if on_branch:
+            btn_pos = discord.ui.Button(
+                label="Снять с должности",
+                style=discord.ButtonStyle.danger,
+            )
+            btn_pos.callback = self.on_remove_position
+        else:
+            btn_pos = discord.ui.Button(
+                label="Вернуть на должность" if has_archive else "Поставить на должность",
+                style=discord.ButtonStyle.success,
+            )
+            btn_pos.callback = self.on_assign_position
 
-    async def on_put_on_branch(self, interaction: discord.Interaction):
+        btn_currency = discord.ui.Button(
+            label="Управление валютой",
+            style=discord.ButtonStyle.primary,
+            disabled=(not on_branch),
+        )
+        btn_currency.callback = self.on_manage_currency
+
+        self.add_item(btn_pos)
+        self.add_item(btn_currency)
+
+    async def on_assign_position(self, interaction: discord.Interaction):
         if not await safe_defer(interaction):
             return
 
@@ -466,7 +392,7 @@ class PutOnBranchRow(discord.ui.ActionRow["StaffManagePanelView"]):
 
         try:
             if role not in target.roles:
-                await target.add_roles(role, reason=f"Постановка на ветку {meta['title']} от {interaction.user}")
+                await target.add_roles(role, reason=f"Назначение на должность {meta['title']} от {interaction.user}")
         except (discord.Forbidden, discord.HTTPException):
             return await send_error_card(
                 interaction,
@@ -477,83 +403,12 @@ class PutOnBranchRow(discord.ui.ActionRow["StaffManagePanelView"]):
         profile = await ensure_staff_profile(guild.id, target.id, branch)
         await update_staff_profile_fields(guild.id, target.id, branch, status="Активен")
         self.view.notice = (
-            f"Пользователь {target.mention} поставлен на ветку **{meta['title']}** "
+            f"Пользователь {target.mention} назначен на должность **{meta['title']}** "
             f"(`{meta['code']} #{profile['staff_number']}`), выдана роль {role.mention}."
         )
         await self.view.refresh(interaction)
 
-
-class ManageStatusRow(discord.ui.ActionRow["StaffManagePanelView"]):
-    def __init__(self, current_status: str):
-        super().__init__()
-        options = [
-            discord.SelectOption(label=st, value=st, default=(st == current_status))
-            for st in STAFF_STATUSES
-        ]
-        sel = discord.ui.Select(placeholder="Изменить статус сотрудника...", options=options)
-        sel.callback = self.on_status
-        self.add_item(sel)
-
-    async def on_status(self, interaction: discord.Interaction):
-        if not await safe_defer(interaction):
-            return
-        new_status = interaction.data["values"][0]
-        if new_status not in STAFF_STATUSES:
-            return
-        await update_staff_profile_fields(
-            interaction.guild.id,
-            self.view.target.id,
-            self.view.branch,
-            status=new_status,
-        )
-        self.view.notice = f"Статус изменён на **{new_status}**."
-        await self.view.refresh(interaction)
-
-
-class ManageActionsRow(discord.ui.ActionRow["StaffManagePanelView"]):
-    def __init__(self, branch: str):
-        super().__init__()
-        btn_econ = discord.ui.Button(
-            label="Поинты / Зарплата" if branch == BRANCH_MODERATION else "Уровень / SupCoins / ЗП",
-            style=discord.ButtonStyle.secondary,
-        )
-        btn_econ.callback = self.on_econ
-        self.add_item(btn_econ)
-
-        btn_warns = discord.ui.Button(
-            label="Выговоры",
-            style=discord.ButtonStyle.secondary,
-        )
-        btn_warns.callback = self.on_warns
-        self.add_item(btn_warns)
-
-        btn_cnt = discord.ui.Button(
-            label="Счётчики",
-            style=discord.ButtonStyle.secondary,
-        )
-        btn_cnt.callback = self.on_counters
-        self.add_item(btn_cnt)
-
-        btn_remove = discord.ui.Button(
-            label="Снять с ветки",
-            style=discord.ButtonStyle.danger,
-        )
-        btn_remove.callback = self.on_remove_from_branch
-        self.add_item(btn_remove)
-
-    async def on_econ(self, interaction: discord.Interaction):
-        profile = await ensure_staff_profile(interaction.guild.id, self.view.target.id, self.view.branch)
-        await interaction.response.send_modal(ManageStaffModal(self.view, "economy", profile))
-
-    async def on_warns(self, interaction: discord.Interaction):
-        profile = await ensure_staff_profile(interaction.guild.id, self.view.target.id, self.view.branch)
-        await interaction.response.send_modal(ManageStaffModal(self.view, "warns", profile))
-
-    async def on_counters(self, interaction: discord.Interaction):
-        profile = await ensure_staff_profile(interaction.guild.id, self.view.target.id, self.view.branch)
-        await interaction.response.send_modal(ManageStaffModal(self.view, "counters", profile))
-
-    async def on_remove_from_branch(self, interaction: discord.Interaction):
+    async def on_remove_position(self, interaction: discord.Interaction):
         if not await safe_defer(interaction):
             return
 
@@ -573,7 +428,7 @@ class ManageActionsRow(discord.ui.ActionRow["StaffManagePanelView"]):
                     f"Не удалось снять роль {role.mention}, так как она выше или на одном уровне с ролью бота.",
                 )
             try:
-                await target.remove_roles(role, reason=f"Снятие с ветки {meta['title']} от {interaction.user}")
+                await target.remove_roles(role, reason=f"Снятие с должности {meta['title']} от {interaction.user}")
             except (discord.Forbidden, discord.HTTPException):
                 return await send_error_card(
                     interaction,
@@ -581,11 +436,104 @@ class ManageActionsRow(discord.ui.ActionRow["StaffManagePanelView"]):
                     f"Не удалось снять роль {role.mention}. Проверьте права бота.",
                 )
 
+        await end_active_vacations_for_user(guild.id, self.view.target.id, branch)
         existing = await get_staff_profile(guild.id, self.view.target.id, branch)
         if existing:
             await update_staff_profile_fields(guild.id, self.view.target.id, branch, status="Неактивен")
 
-        self.view.notice = f"Пользователь {self.view.target.mention} снят с ветки **{meta['title']}**."
+        self.view.notice = f"Пользователь {self.view.target.mention} снят с должности **{meta['title']}**."
+        await self.view.refresh(interaction)
+
+    async def on_manage_currency(self, interaction: discord.Interaction):
+        profile = await ensure_staff_profile(interaction.guild.id, self.view.target.id, self.view.branch)
+        await interaction.response.send_modal(ManageCurrencyModal(self.view, profile))
+
+
+class ManageSecondaryRow(discord.ui.ActionRow["StaffManagePanelView"]):
+    def __init__(self, *, on_branch: bool, on_vacation: bool):
+        super().__init__()
+        btn_warns = discord.ui.Button(
+            label="Управление выговорами",
+            style=discord.ButtonStyle.secondary,
+            disabled=(not on_branch),
+        )
+        btn_warns.callback = self.on_open_warns
+        self.add_item(btn_warns)
+
+        if on_branch and on_vacation:
+            btn_end_vac = discord.ui.Button(
+                label="Завершить отпуск",
+                style=discord.ButtonStyle.secondary,
+            )
+            btn_end_vac.callback = self.on_end_vacation
+            self.add_item(btn_end_vac)
+
+    async def on_open_warns(self, interaction: discord.Interaction):
+        if not await safe_defer(interaction):
+            return
+        self.view.mode = "warns"
+        self.view.notice = None
+        await self.view.refresh(interaction)
+
+    async def on_end_vacation(self, interaction: discord.Interaction):
+        if not await safe_defer(interaction):
+            return
+        await end_active_vacations_for_user(interaction.guild.id, self.view.target.id, self.view.branch)
+        await update_staff_profile_fields(interaction.guild.id, self.view.target.id, self.view.branch, status="Активен")
+        self.view.notice = "Отпуск сотрудника завершён досрочно, статус возвращён на **Активен**."
+        await self.view.refresh(interaction)
+
+
+class ManageWarnsRow(discord.ui.ActionRow["StaffManagePanelView"]):
+    def __init__(self, current_warns: int):
+        super().__init__()
+        btn_add = discord.ui.Button(
+            label="Выдать выговор (+1)",
+            style=discord.ButtonStyle.danger,
+            disabled=(current_warns >= 3),
+        )
+        btn_add.callback = self.on_add_warn
+
+        btn_sub = discord.ui.Button(
+            label="Снять выговор (-1)",
+            style=discord.ButtonStyle.success,
+            disabled=(current_warns <= 0),
+        )
+        btn_sub.callback = self.on_sub_warn
+
+        btn_back = discord.ui.Button(
+            label="Назад",
+            style=discord.ButtonStyle.secondary,
+        )
+        btn_back.callback = self.on_back
+
+        self.add_item(btn_add)
+        self.add_item(btn_sub)
+        self.add_item(btn_back)
+
+    async def on_add_warn(self, interaction: discord.Interaction):
+        if not await safe_defer(interaction):
+            return
+        profile = await ensure_staff_profile(interaction.guild.id, self.view.target.id, self.view.branch)
+        new_val = min(3, int(profile.get("warns", 0)) + 1)
+        await update_staff_profile_fields(interaction.guild.id, self.view.target.id, self.view.branch, warns=new_val)
+        self.view.notice = f"Выдан выговор. Текущий счётчик: `{new_val}/3`."
+        await self.view.refresh(interaction)
+
+    async def on_sub_warn(self, interaction: discord.Interaction):
+        if not await safe_defer(interaction):
+            return
+        profile = await ensure_staff_profile(interaction.guild.id, self.view.target.id, self.view.branch)
+        new_val = max(0, int(profile.get("warns", 0)) - 1)
+        await update_staff_profile_fields(interaction.guild.id, self.view.target.id, self.view.branch, warns=new_val)
+        self.view.notice = f"Выговор снят. Текущий счётчик: `{new_val}/3`."
+        await self.view.refresh(interaction)
+
+    async def on_back(self, interaction: discord.Interaction):
+        if not await safe_defer(interaction):
+            return
+        self.view.mode = "main"
+        self.view.notice = None
         await self.view.refresh(interaction)
 
 
@@ -596,6 +544,7 @@ class StaffManagePanelView(NorisLayout):
         self.caller = caller
         self.target = target
         self.branch = branch
+        self.mode = "main"  # "main" | "warns"
         self.notice: str | None = None
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
@@ -605,7 +554,7 @@ class StaffManagePanelView(NorisLayout):
         if not interaction.guild or not isinstance(interaction.user, discord.Member):
             return False
         meta = BRANCH_META[self.branch]
-        if not await has_category_access(interaction.guild, interaction.user, meta["permission_cat"]):
+        if not await has_category_access(interaction.guild, interaction.user, meta["manage_perm"]):
             await send_error_card(interaction, "Нет доступа", "Ваш доступ к управлению этой веткой отозван.")
             return False
         return True
@@ -615,70 +564,79 @@ class StaffManagePanelView(NorisLayout):
         meta = BRANCH_META[self.branch]
         cfg = await get_mod_config(self.guild.id)
         member = self.guild.get_member(self.target.id) or self.target
-        role_id = cfg.get(meta["role_col"])
-        role = self.guild.get_role(role_id) if role_id else None
         on_branch = isinstance(member, discord.Member) and member_has_branch_role(member, cfg, self.branch)
 
         profile = await get_staff_profile(self.guild.id, member.id, self.branch)
         if on_branch and profile is None:
             profile = await ensure_staff_profile(self.guild.id, member.id, self.branch)
 
-        notice_block = f"> {self.notice}\n\n" if self.notice else ""
-        role_display = role.mention if role else f"`Не настроена в {meta['setup_cmd']}`"
-
-        header_text = (
-            f"### {meta['branch_ru']} • Управление сотрудником\n"
-            f"• **Пользователь:** {member.mention} (`{member.name}`)\n"
-            f"• **ID:** `{member.id}`\n"
-            f"• **Роль ветки:** {role_display}\n"
-            f"• **На ветке:** {'🟢 Состоит' if on_branch else '🔴 Не состоит'}"
+        _, status_display, active_vac = await resolve_staff_status(
+            self.guild.id,
+            member.id,
+            self.branch,
+            has_role=on_branch,
+            profile=profile,
         )
 
-        rows: list[discord.ui.ActionRow] = []
-
         if not on_branch:
-            archive_line = ""
-            if profile:
-                archive_line = (
-                    f"\n\n**Архивный профиль (`{meta['code']} #{profile['staff_number']}`):**\n"
-                    f"• **Выговоры:** `{profile.get('warns', 0)}/3` • **Зарплата:** `{profile.get('salary', 0)}` • "
-                    f"**Онлайн:** `{format_voice_short(int(profile.get('voice_seconds') or 0))}`"
-                )
+            self.mode = "main"
 
+        header_text = (
+            "### Выбранный пользователь:\n"
+            f"- {member.mention}\n"
+            f"- {member.name}\n"
+            f"- {member.id}"
+        )
+
+        notice_suffix = f"\n\n> {self.notice}" if self.notice else ""
+
+        if self.mode == "warns" and on_branch and profile is not None:
+            cur_warns = int(profile.get("warns", 0))
             body_text = (
-                f"{notice_block}"
-                f"Пользователь сейчас не состоит на ветке **{meta['title']}**.\n"
-                f"Нажми кнопку ниже, чтобы поставить его на ветку и выдать роль {role_display}."
-                f"{archive_line}"
+                "### Управление выговорами:\n\n"
+                f"• **Текущие выговоры:** `{cur_warns}/3`"
+                f"{notice_suffix}"
             )
-            rows.append(PutOnBranchRow(meta["title"]))
+            rows: list[discord.ui.ActionRow] = [ManageWarnsRow(cur_warns)]
         else:
-            now = int(time.time())
-            joined_at = int(profile.get("joined_at") or now)
-            days_on_branch = max(0, (now - joined_at) // 86400)
-            status_raw = str(profile.get("status") or "Неактивен")
-            status_display = STATUS_BADGES.get(status_raw, status_raw)
-            voice_str = format_voice_short(int(profile.get("voice_seconds") or 0))
-
-            if self.branch == BRANCH_MODERATION:
-                stats_lines = (
-                    f"• **{meta['code']}:** `#{profile['staff_number']}` • **Статус:** {status_display} • **Дней:** `{days_on_branch}`\n"
-                    f"• **Поинты:** `{profile.get('points', 0)}` • **Зарплата:** `{profile.get('salary', 0)}` • **Выговоры:** `{profile.get('warns', 0)}/3`\n"
-                    f"• **Онлайн:** `{voice_str}` • **Баны:** `{profile.get('bans_count', 0)}` • **Муты (Г/Т):** `{profile.get('voice_mutes_count', 0)}/{profile.get('text_mutes_count', 0)}`\n"
-                    f"• **Замечания:** `{profile.get('remarks_count', 0)}` • **Отстранения:** `{profile.get('suspensions_count', 0)}` • **Вызовы/Репорты:** `{profile.get('calls_count', 0)}/{profile.get('reports_count', 0)}`"
+            if not on_branch or profile is None:
+                body_text = (
+                    f"### {meta['stats_heading']}\n\n"
+                    "```\nСтатистика недоступна\n```"
+                    f"{notice_suffix}"
                 )
             else:
-                rating_val = float(profile.get("rating", 5.0))
-                stats_lines = (
-                    f"• **{meta['code']}:** `#{profile['staff_number']}` • **Статус:** {status_display} • **Дней:** `{days_on_branch}`\n"
-                    f"• **Уровень:** `{profile.get('level', 1)}` • **SupCoins:** `{profile.get('supcoins', 0)}` • **Рейтинг:** `{rating_val:.1f}`\n"
-                    f"• **Зарплата:** `{profile.get('salary', 0)}` • **Выговоры:** `{profile.get('warns', 0)}/3` • **Онлайн:** `{voice_str}`\n"
-                    f"• **Верификации:** `{profile.get('verifications_count', 0)}` • **Недопуски:** `{profile.get('denials_count', 0)}` • **Тикеты:** `{profile.get('tickets_count', 0)}`"
+                now = int(time.time())
+                joined_at = int(profile.get("joined_at") or now)
+                days_on_branch = max(0, (now - joined_at) // 86400)
+                voice_str = format_voice_short(int(profile.get("voice_seconds") or 0))
+
+                if self.branch == BRANCH_MODERATION:
+                    stats_lines = (
+                        f"• **{meta['code']}:** `#{profile['staff_number']}` • **Статус:** {status_display} • **Дней:** `{days_on_branch}`\n"
+                        f"• **Поинты:** `{profile.get('points', 0)}` • **Зарплата:** `{profile.get('salary', 0)}` • **Выговоры:** `{profile.get('warns', 0)}/3`\n"
+                        f"• **Онлайн:** `{voice_str}` • **Баны:** `{profile.get('bans_count', 0)}` • **Муты (Г/Т):** `{profile.get('voice_mutes_count', 0)}/{profile.get('text_mutes_count', 0)}`\n"
+                        f"• **Замечания:** `{profile.get('remarks_count', 0)}` • **Отстранения:** `{profile.get('suspensions_count', 0)}` • **Вызовы / Репорты:** `{profile.get('calls_count', 0)}/{profile.get('reports_count', 0)}`"
+                    )
+                else:
+                    rating_val = float(profile.get("rating", 5.0))
+                    stats_lines = (
+                        f"• **{meta['code']}:** `#{profile['staff_number']}` • **Статус:** {status_display} • **Дней:** `{days_on_branch}`\n"
+                        f"• **Уровень:** `{profile.get('level', 1)}` • **SupCoins:** `{profile.get('supcoins', 0)}` • **Рейтинг:** `{rating_val:.1f}`\n"
+                        f"• **Зарплата:** `{profile.get('salary', 0)}` • **Выговоры:** `{profile.get('warns', 0)}/3` • **Онлайн:** `{voice_str}`\n"
+                        f"• **Верификации:** `{profile.get('verifications_count', 0)}` • **Недопуски:** `{profile.get('denials_count', 0)}` • **Тикеты:** `{profile.get('tickets_count', 0)}`"
+                    )
+
+                body_text = (
+                    f"### {meta['stats_heading']}\n\n"
+                    f"{stats_lines}"
+                    f"{notice_suffix}"
                 )
 
-            body_text = f"{notice_block}**Текущие данные профиля:**\n{stats_lines}"
-            rows.append(ManageStatusRow(status_raw))
-            rows.append(ManageActionsRow(self.branch))
+            rows = [
+                ManagePrimaryRow(on_branch=on_branch, has_archive=(profile is not None)),
+                ManageSecondaryRow(on_branch=on_branch, on_vacation=(active_vac is not None)),
+            ]
 
         items: list[discord.ui.Item] = [
             discord.ui.Section(

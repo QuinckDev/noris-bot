@@ -26,7 +26,7 @@ class SupSetupTabRow(discord.ui.ActionRow["SupSetupView"]):
                 default=(current_tab == "support_roles"),
             ),
             discord.SelectOption(
-                label="2. Ветки логов верификации",
+                label="2. Ветки логов и отпусков саппортов",
                 value="logs",
                 default=(current_tab == "logs"),
             ),
@@ -135,7 +135,7 @@ class SupLogSlotSelectRow(discord.ui.ActionRow["SupSetupView"]):
             discord.SelectOption(label=label, value=key, default=(key == current_slot))
             for key, label in SUP_LOG_THREAD_SLOTS
         ]
-        sel = discord.ui.Select(placeholder="Выберите тип лога саппортов...", options=options)
+        sel = discord.ui.Select(placeholder="Выберите тип лога / отчёта саппортов...", options=options)
         sel.callback = self.on_log_slot
         self.add_item(sel)
 
@@ -147,11 +147,11 @@ class SupLogSlotSelectRow(discord.ui.ActionRow["SupSetupView"]):
 
 
 class SupLogButtonsRow(discord.ui.ActionRow["SupSetupView"]):
-    @discord.ui.button(label="Указать ID ветки (поста)", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label="Указать ID канала / ветки", style=discord.ButtonStyle.secondary)
     async def set_thread_id_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.send_modal(SetLogThreadModal(self.view))
 
-    @discord.ui.button(label="Очистить ветку", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label="Очистить", style=discord.ButtonStyle.secondary)
     async def clear_thread_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not await safe_defer(interaction):
             return
@@ -169,12 +169,13 @@ class SupLogButtonsRow(discord.ui.ActionRow["SupSetupView"]):
                 interaction,
                 "Требуется Сообщество (Community)",
                 "Для автосоздания форума включи режим Сообщества в настройках сервера Discord, "
-                "либо укажи ID веток вручную кнопкой **«Указать ID ветки (поста)»**.",
+                "либо укажи ID каналов/веток вручную кнопкой **«Указать ID канала / ветки»**.",
             )
 
         posts_to_create = [
             ("log_verify_thread_id", "Верификации", "Ветка логов пройденных верификаций."),
             ("log_denial_thread_id", "Недопуски", "Ветка логов недопусков на верификации."),
+            ("log_sup_vacation_thread_id", "Отчёты на отпуск (Support)", "Ветка запросов на отпуск от саппортов (`/sup-vacation`)."),
         ]
 
         cfg = await get_mod_config(guild.id)
@@ -205,7 +206,7 @@ class SupLogButtonsRow(discord.ui.ActionRow["SupSetupView"]):
             forum = await guild.create_forum(
                 name="логи-саппортов",
                 overwrites=overwrites,
-                topic="Форум логов верификации и недопусков • Noris",
+                topic="Форум логов верификации и отпусков саппортов • Noris",
             )
         except (discord.Forbidden, discord.HTTPException):
             return await send_error_card(
@@ -272,10 +273,11 @@ class SupSetupView(NorisLayout):
         else:
             active_log_label = LOG_SLOT_LABELS.get(self.selected_log_slot, "—")
             body = (
-                f"**Редактируемая ветка:** `{active_log_label}`\n\n"
+                f"**Редактируемый канал / ветка:** `{active_log_label}`\n\n"
                 f"• **Верификации:** {fmt_thread(self.guild, cfg.get('log_verify_thread_id'))}\n"
-                f"• **Недопуски:** {fmt_thread(self.guild, cfg.get('log_denial_thread_id'))}\n\n"
-                "-# Логи верификации и недопусков отправляются комментариями в указанные посты форума."
+                f"• **Недопуски:** {fmt_thread(self.guild, cfg.get('log_denial_thread_id'))}\n"
+                f"• **Отчёты на отпуск (`/sup-vacation`):** {fmt_thread(self.guild, cfg.get('log_sup_vacation_thread_id'))}\n\n"
+                "-# Можно указать ID как текстового канала, так и поста (ветки) форума."
             )
             rows.extend([
                 SupLogSlotSelectRow(self.selected_log_slot),
@@ -299,7 +301,7 @@ class SupSetupCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
 
-    @app_commands.command(name="sup-setup", description="Настройка ролей верификации и логов ветки саппортов • Noris")
+    @app_commands.command(name="sup-setup", description="Настройка ролей верификации, логов и отпусков саппортов • Noris")
     @require_category("support")
     async def sup_setup_cmd(self, interaction: discord.Interaction):
         if not await safe_defer(interaction, ephemeral=True):

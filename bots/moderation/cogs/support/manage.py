@@ -10,9 +10,9 @@ class SupManageCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
 
-    @app_commands.command(name="sup-manage", description="Управление саппортом (поставить/снять с ветки, профиль)")
+    @app_commands.command(name="sup-manage", description="Управление саппортом (должность, валюта, выговоры)")
     @app_commands.describe(user="Пользователь сервера")
-    @require_category("support")
+    @require_category("sup_manage")
     async def sup_manage_cmd(self, interaction: discord.Interaction, user: discord.Member):
         await handle_manage_command(interaction, user, BRANCH_SUPPORT)
 
