@@ -1,3 +1,4 @@
+import asyncio
 import time
 import traceback
 from typing import Optional
@@ -5,7 +6,6 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 from core.economy import (
-    add_balance,
     format_currency,
     get_balance,
     get_economy_config,
@@ -17,6 +17,7 @@ from core.style import (
     clean_inline,
     noris_card,
     safe_defer,
+    safe_send_dm,
     send_error_card,
     send_log_card,
     spawn_background,
@@ -27,11 +28,23 @@ from bots.noris_main.db import (
     create_marriage,
     delete_marriage,
     get_main_settings,
+    get_marriage_by_room_id,
     get_user_marriage,
     list_active_marriages,
     update_main_settings,
     update_marriage,
 )
+
+
+def _resolve_love_room_title(guild: discord.Guild, marriage: dict) -> str:
+    custom = (marriage.get("love_room_name") or "").strip()
+    if custom:
+        return custom[:64]
+    u1 = guild.get_member(int(marriage["user1_id"]))
+    u2 = guild.get_member(int(marriage["user2_id"]))
+    n1 = u1.display_name if u1 else str(marriage["user1_id"])
+    n2 = u2.display_name if u2 else str(marriage["user2_id"])
+    return f"💕 {n1[:14]} & {n2[:14]}"
 
 
 async def _sync_marry_roles(guild: discord.Guild, u1_id: int, u2_id: int, *, add: bool):
@@ -61,9 +74,13 @@ async def _cleanup_love_room(guild: discord.Guild, marriage: dict):
     if ch is not None:
         try:
             await ch.delete(reason="Noris Marry: удаление любовной комнаты")
-        except (discord.Forbidden, discord.HTTPException):
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
             pass
 
+
+# ==============================================================================
+# Proposal View (/marry)
+# ==============================================================================
 
 class MarryProposalView(NorisLayout):
     def __init__(self, guild: discord.Guild, proposer: discord.Member, target: discord.Member, price: int, eco_cfg: dict):
@@ -123,14 +140,20 @@ class MarryProposalView(NorisLayout):
         marriage = await create_marriage(self.guild.id, self.proposer.id, self.target.id)
         await _sync_marry_roles(self.guild, self.proposer.id, self.target.id, add=True)
 
+        settings = await get_main_settings(self.guild.id)
+        trig_line = (
+            f"\n• Зайти в личную любовную комнату можно через канал <#{settings['marry_trigger_channel_id']}>."
+            if settings.get("marry_trigger_channel_id")
+            else ""
+        )
+
         body = (
             f"💖 {self.proposer.mention} и {self.target.mention} теперь официально в браке!\n\n"
             f"• **Дата свадьбы:** <t:{int(marriage['married_at'])}:f>\n"
-            "• Посмотреть любовный профиль можно командой `/love-profile`."
+            f"• Управлять профилем и названием лаврумы можно в `/love-profile`.{trig_line}"
         )
         await interaction.edit_original_response(view=noris_card("💍 Брак зарегистрирован!", body, self.target))
 
-        settings = await get_main_settings(self.guild.id)
         spawn_background(
             send_log_card(
                 self.guild,
@@ -228,22 +251,71 @@ class LoveBioModal(discord.ui.Modal, title="Изменить описание п
         await self.panel.refresh(interaction)
 
 
+class LoveRoomNameModal(discord.ui.Modal, title="Название любовной комнаты"):
+    name_in = discord.ui.TextInput(
+        label="Новое название канала (пусто = по умолчанию)",
+        placeholder="Например: Наш уютный уголок",
+        max_length=64,
+        required=False,
+    )
+
+    def __init__(self, panel: "LoveProfileView", current_name: str):
+        super().__init__()
+        self.panel = panel
+        self.name_in.default = current_name[:64]
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if not await safe_defer(interaction):
+            return
+        guild = interaction.guild
+        m = await get_user_marriage(guild.id, self.panel.target.id)
+        if not m:
+            return await send_error_card(interaction, "Ошибка", "Брак уже не активен.")
+
+        new_name = self.name_in.value.strip()[:64]
+        updated = await update_marriage(int(m["id"]), love_room_name=new_name)
+
+        # Если лаврума сейчас открыта — сразу переименовываем живой голосовой канал
+        if updated and updated.get("love_room_id"):
+            vc = guild.get_channel(int(updated["love_room_id"]))
+            if isinstance(vc, discord.VoiceChannel):
+                try:
+                    await vc.edit(
+                        name=_resolve_love_room_title(guild, updated),
+                        reason=f"Смена названия лаврумы от {interaction.user}",
+                    )
+                except (discord.Forbidden, discord.HTTPException):
+                    pass
+
+        shown = new_name if new_name else "По умолчанию (ники пары)"
+        self.panel.notice = f"Название лаврумы обновлено: **{clean_inline(shown)}**."
+        await self.panel.refresh(interaction)
+
+
 class LoveProfileActionsRow(discord.ui.ActionRow["LoveProfileView"]):
-    def __init__(self, has_room: bool):
+    def __init__(self, *, paid_mode: bool, has_active_sub: bool):
         super().__init__()
         b_dep = discord.ui.Button(label="Пополнить банк", style=discord.ButtonStyle.primary)
         b_dep.callback = self.on_deposit
-        b_bio = discord.ui.Button(label="Изменить статус", style=discord.ButtonStyle.secondary)
+        b_bio = discord.ui.Button(label="Статус", style=discord.ButtonStyle.secondary)
         b_bio.callback = self.on_bio
-        b_room = discord.ui.Button(
-            label="Продлить лаврум" if has_room else "Создать лаврум",
-            style=discord.ButtonStyle.success,
-        )
-        b_room.callback = self.on_room
+        b_name = discord.ui.Button(label="Название лаврумы", style=discord.ButtonStyle.secondary)
+        b_name.callback = self.on_room_name
+        self.add_item(b_dep)
+        self.add_item(b_bio)
+        self.add_item(b_name)
+
+        if paid_mode:
+            b_sub = discord.ui.Button(
+                label="Продлить лавруму" if has_active_sub else "Оплатить лавруму",
+                style=discord.ButtonStyle.success,
+            )
+            b_sub.callback = self.on_pay_room
+            self.add_item(b_sub)
+
         b_div = discord.ui.Button(label="Развестись", style=discord.ButtonStyle.danger)
         b_div.callback = self.on_divorce
-        for b in (b_dep, b_bio, b_room, b_div):
-            self.add_item(b)
+        self.add_item(b_div)
 
     async def on_deposit(self, interaction: discord.Interaction):
         await interaction.response.send_modal(LoveDepositModal(self.view))
@@ -251,7 +323,10 @@ class LoveProfileActionsRow(discord.ui.ActionRow["LoveProfileView"]):
     async def on_bio(self, interaction: discord.Interaction):
         await interaction.response.send_modal(LoveBioModal(self.view, self.view.marriage.get("bio") or ""))
 
-    async def on_room(self, interaction: discord.Interaction):
+    async def on_room_name(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(LoveRoomNameModal(self.view, self.view.marriage.get("love_room_name") or ""))
+
+    async def on_pay_room(self, interaction: discord.Interaction):
         if not await safe_defer(interaction):
             return
         guild = interaction.guild
@@ -259,15 +334,10 @@ class LoveProfileActionsRow(discord.ui.ActionRow["LoveProfileView"]):
         if not m:
             return await send_error_card(interaction, "Ошибка", "Брак уже не активен.")
 
-        settings = await get_main_settings(guild.id)
         eco_cfg = await get_economy_config(guild.id)
-        cat_id = settings.get("marry_category_id") or settings.get("personal_room_category_id")
-        cat = guild.get_channel(cat_id) if cat_id else None
-        if not isinstance(cat, discord.CategoryChannel):
-            return await send_error_card(interaction, "Не настроено", "Категория любовных комнат не настроена в `/marry-manage`.")
-
-        existing_ch = guild.get_channel(int(m["love_room_id"])) if m.get("love_room_id") else None
-        price = int(eco_cfg["room_prolong_price"] if existing_ch else eco_cfg["room_price"])
+        now = int(time.time())
+        has_sub = bool(m.get("love_room_expires_at") and int(m["love_room_expires_at"]) > now)
+        price = int(eco_cfg["room_prolong_price"] if has_sub else eco_cfg["room_price"])
         days = int(eco_cfg["role_duration_days"] or 30)
 
         if int(m["love_balance"]) >= price:
@@ -278,7 +348,7 @@ class LoveProfileActionsRow(discord.ui.ActionRow["LoveProfileView"]):
                 interaction.user.id,
                 price,
                 tx_type="love_room",
-                description="Оплата любовной комнаты",
+                description="Оплата доступа к любовной комнате",
             )
             if not ok:
                 return await send_error_card(
@@ -287,37 +357,10 @@ class LoveProfileActionsRow(discord.ui.ActionRow["LoveProfileView"]):
                     f"Нужно `{format_currency(price, eco_cfg)}` (в семейном банке или на вашем балансе).",
                 )
 
-        now = int(time.time())
-        if existing_ch:
-            base = max(now, int(m.get("love_room_expires_at") or now))
-            new_exp = base + days * 86400
-            await update_marriage(int(m["id"]), love_room_expires_at=new_exp)
-            self.view.notice = f"Любовная комната {existing_ch.mention} продлена до <t:{new_exp}:D>."
-        else:
-            u1 = guild.get_member(int(m["user1_id"]))
-            u2 = guild.get_member(int(m["user2_id"]))
-            n1 = u1.display_name if u1 else str(m["user1_id"])
-            n2 = u2.display_name if u2 else str(m["user2_id"])
-            overwrites = {
-                guild.default_role: discord.PermissionOverwrite(connect=False, view_channel=True),
-                guild.me: discord.PermissionOverwrite(view_channel=True, connect=True, manage_channels=True, move_members=True),
-            }
-            for member in (u1, u2):
-                if member:
-                    overwrites[member] = discord.PermissionOverwrite(connect=True, speak=True, view_channel=True, manage_channels=True)
-            try:
-                vc = await guild.create_voice_channel(
-                    name=f"💕 {n1[:14]} & {n2[:14]}",
-                    category=cat,
-                    user_limit=2,
-                    overwrites=overwrites,
-                    reason="Noris Marry: создание любовной комнаты",
-                )
-            except (discord.Forbidden, discord.HTTPException):
-                return await send_error_card(interaction, "Ошибка прав", "Не удалось создать голосовой канал. Проверьте права бота.")
-            new_exp = now + days * 86400
-            await update_marriage(int(m["id"]), love_room_id=vc.id, love_room_expires_at=new_exp)
-            self.view.notice = f"Создана любовная комната {vc.mention} до <t:{new_exp}:D>."
+        base = max(now, int(m.get("love_room_expires_at") or now))
+        new_exp = base + days * 86400
+        await update_marriage(int(m["id"]), love_room_expires_at=new_exp)
+        self.view.notice = f"Доступ к любовной комнате оплачен до <t:{new_exp}:D>!"
         await self.view.refresh(interaction)
 
     async def on_divorce(self, interaction: discord.Interaction):
@@ -359,16 +402,33 @@ class LoveProfileView(NorisLayout):
         fresh = await get_user_marriage(self.guild.id, self.target.id)
         if fresh:
             self.marriage = fresh
+
+        settings = await get_main_settings(self.guild.id)
         eco_cfg = await get_economy_config(self.guild.id)
         m = self.marriage
         now = int(time.time())
         days_together = max(0, (now - int(m["married_at"])) // 86400)
+
+        paid_mode = bool(settings.get("marry_room_paid"))
+        has_sub = bool(m.get("love_room_expires_at") and int(m["love_room_expires_at"]) > now)
+
         room_ch = self.guild.get_channel(int(m["love_room_id"])) if m.get("love_room_id") else None
-        room_line = (
-            f"{room_ch.mention} (до <t:{int(m['love_room_expires_at'])}:D>)"
-            if room_ch and m.get("love_room_expires_at")
-            else "Не создана"
-        )
+        room_title = _resolve_love_room_title(self.guild, m)
+        trig_id = settings.get("marry_trigger_channel_id")
+
+        if room_ch:
+            room_status = f"🟢 Открыта сейчас: {room_ch.mention}"
+        elif paid_mode and not has_sub:
+            room_status = f"🔒 Требуется оплата (`{format_currency(int(eco_cfg['room_price']), eco_cfg)}`)"
+        elif trig_id:
+            room_status = f"Зайдите в <#{trig_id}>, чтобы открыть комнату"
+        else:
+            room_status = "Канал входа не настроен в `/marry-manage`"
+
+        sub_line = ""
+        if paid_mode:
+            sub_line = f"\n• **Подписка на лавруму:** {'до <t:' + str(int(m['love_room_expires_at'])) + ':D>' if has_sub else 'Не оплачена'}"
+
         bio_line = f"\n> {clean_inline(m.get('bio'))}" if m.get("bio") else ""
         prefix = f"> {self.notice}\n\n" if self.notice else ""
 
@@ -377,11 +437,12 @@ class LoveProfileView(NorisLayout):
             f"• **Вместе:** `{days_together}` дн. (с <t:{int(m['married_at'])}:D>)\n"
             f"• **Семейный банк:** `{format_currency(int(m['love_balance']), eco_cfg)}`\n"
             f"• **Совместный онлайн в войсе:** `{format_voice_short(int(m['love_voice_seconds']))}`\n"
-            f"• **Любовная комната:** {room_line}"
+            f"• **Название лаврумы:** `{clean_inline(room_title)}`\n"
+            f"• **Любовная комната:** {room_status}{sub_line}"
         )
 
         is_partner = self.caller.id in (int(m["user1_id"]), int(m["user2_id"]))
-        rows = [LoveProfileActionsRow(has_room=(room_ch is not None))] if is_partner else []
+        rows = [LoveProfileActionsRow(paid_mode=paid_mode, has_active_sub=has_sub)] if is_partner else []
         self.add_item(self.build_container(f"Noris • Любовный профиль #{m['id']}", body, self.target, *rows))
 
     async def refresh(self, interaction: discord.Interaction):
@@ -396,7 +457,7 @@ class LoveProfileView(NorisLayout):
 
 
 # ==============================================================================
-# /marry-manage Admin Settings Panel
+# /marry-manage Admin Settings Panel (with Join-to-Create setup)
 # ==============================================================================
 
 class MarryRoleSelectRow(discord.ui.ActionRow["MarryManageView"]):
@@ -408,6 +469,7 @@ class MarryRoleSelectRow(discord.ui.ActionRow["MarryManageView"]):
         if role.is_default() or role.managed or role >= interaction.guild.me.top_role:
             return await send_error_card(interaction, "Ошибка", "Выберите обычную роль ниже роли бота.")
         await update_main_settings(interaction.guild.id, marry_role_id=role.id)
+        self.view.notice = f"Роль брака установлена: {role.mention}."
         await self.view.refresh(interaction)
 
 
@@ -415,12 +477,31 @@ class MarryCatSelectRow(discord.ui.ActionRow["MarryManageView"]):
     @discord.ui.select(
         cls=discord.ui.ChannelSelect,
         channel_types=[discord.ChannelType.category],
-        placeholder="Выбрать категорию для любовных комнат...",
+        placeholder="Выбрать категорию любовных комнат (— · Любовные)...",
     )
     async def on_cat(self, interaction: discord.Interaction, select: discord.ui.ChannelSelect):
         if not await safe_defer(interaction):
             return
         await update_main_settings(interaction.guild.id, marry_category_id=select.values[0].id)
+        self.view.notice = f"Категория любовных комнат: <#{select.values[0].id}>."
+        await self.view.refresh(interaction)
+
+
+class MarryTriggerSelectRow(discord.ui.ActionRow["MarryManageView"]):
+    @discord.ui.select(
+        cls=discord.ui.ChannelSelect,
+        channel_types=[discord.ChannelType.voice],
+        placeholder="Выбрать канал-триггер входа (🤍 · Войти)...",
+    )
+    async def on_trigger(self, interaction: discord.Interaction, select: discord.ui.ChannelSelect):
+        if not await safe_defer(interaction):
+            return
+        vc = interaction.guild.get_channel(select.values[0].id)
+        updates = {"marry_trigger_channel_id": select.values[0].id}
+        if vc and vc.category_id:
+            updates["marry_category_id"] = vc.category_id
+        await update_main_settings(interaction.guild.id, **updates)
+        self.view.notice = f"Канал входа в лаврумы: <#{select.values[0].id}>."
         await self.view.refresh(interaction)
 
 
@@ -434,6 +515,77 @@ class MarryLogSelectRow(discord.ui.ActionRow["MarryManageView"]):
         if not await safe_defer(interaction):
             return
         await update_main_settings(interaction.guild.id, marry_log_channel_id=select.values[0].id)
+        self.view.notice = f"Канал логов браков: <#{select.values[0].id}>."
+        await self.view.refresh(interaction)
+
+
+class MarryManageButtonsRow(discord.ui.ActionRow["MarryManageView"]):
+    def __init__(self, paid_mode: bool):
+        super().__init__()
+        b_auto = discord.ui.Button(label="Автосоздать «— · Любовные» и «🤍 · Войти»", style=discord.ButtonStyle.success)
+        b_auto.callback = self.on_auto_setup
+        b_mode = discord.ui.Button(
+            label="Режим: Платная аренда" if paid_mode else "Режим: Бесплатно для пар",
+            style=discord.ButtonStyle.secondary,
+        )
+        b_mode.callback = self.on_toggle_paid
+        self.add_item(b_auto)
+        self.add_item(b_mode)
+
+    async def on_auto_setup(self, interaction: discord.Interaction):
+        if not await safe_defer(interaction):
+            return
+        guild = interaction.guild
+        st = await get_main_settings(guild.id)
+        marry_role = guild.get_role(st["marry_role_id"]) if st.get("marry_role_id") else None
+
+        cat_overwrites = {
+            guild.me: discord.PermissionOverwrite(
+                view_channel=True, connect=True, manage_channels=True, move_members=True, manage_permissions=True
+            ),
+        }
+        trig_overwrites = {
+            guild.me: discord.PermissionOverwrite(
+                view_channel=True, connect=True, manage_channels=True, move_members=True, manage_permissions=True
+            ),
+        }
+        if marry_role:
+            trig_overwrites[guild.default_role] = discord.PermissionOverwrite(view_channel=True, connect=False)
+            trig_overwrites[marry_role] = discord.PermissionOverwrite(view_channel=True, connect=True)
+        else:
+            trig_overwrites[guild.default_role] = discord.PermissionOverwrite(view_channel=True, connect=True)
+
+        try:
+            cat = await guild.create_category("— · Любовные", overwrites=cat_overwrites, reason="Noris Marry: автонастройка лаврум")
+            trig = await guild.create_voice_channel(
+                name="🤍 · Войти",
+                category=cat,
+                user_limit=1,
+                overwrites=trig_overwrites,
+                reason="Noris Marry: канал-триггер любовных комнат",
+            )
+        except (discord.Forbidden, discord.HTTPException):
+            return await send_error_card(
+                interaction,
+                "Ошибка прав",
+                "Не удалось создать категорию и голосовой канал. Проверьте права бота («Управление каналами» и «Управление правами»).",
+            )
+
+        await update_main_settings(guild.id, marry_category_id=cat.id, marry_trigger_channel_id=trig.id)
+        self.view.notice = f"Созданы категория {cat.mention} и канал входа {trig.mention} (`00 / 01`)."
+        await self.view.refresh(interaction)
+
+    async def on_toggle_paid(self, interaction: discord.Interaction):
+        if not await safe_defer(interaction):
+            return
+        st = await get_main_settings(interaction.guild.id)
+        new_val = 0 if st.get("marry_room_paid") else 1
+        await update_main_settings(interaction.guild.id, marry_room_paid=new_val)
+        self.view.notice = (
+            "Включён платный режим: пары оплачивают доступ к лавруме в `/love-profile`."
+            if new_val
+            else "Включён бесплатный режим: любая пара в браке может заходить в `🤍 · Войти`."
+        )
         await self.view.refresh(interaction)
 
 
@@ -442,6 +594,7 @@ class MarryManageView(NorisLayout):
         super().__init__(timeout=300)
         self.guild = guild
         self.caller = caller
+        self.notice: str | None = None
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.caller.id:
@@ -458,23 +611,31 @@ class MarryManageView(NorisLayout):
         marriages = await list_active_marriages(self.guild.id)
         role_txt = f"<@&{st['marry_role_id']}>" if st.get("marry_role_id") else "`Не задана`"
         cat_txt = f"<#{st['marry_category_id']}>" if st.get("marry_category_id") else "`Не задана`"
+        trig_txt = f"<#{st['marry_trigger_channel_id']}>" if st.get("marry_trigger_channel_id") else "`Не задан`"
         log_txt = f"<#{st['marry_log_channel_id']}>" if st.get("marry_log_channel_id") else "`Не задан`"
+        paid_mode = bool(st.get("marry_room_paid"))
+        mode_txt = "💳 Платная подписка (в `/love-profile`)" if paid_mode else "🆓 Бесплатно для всех пар в браке"
+        prefix = f"> {self.notice}\n\n" if self.notice else ""
 
         body = (
-            f"• **Активных браков на сервере:** `{len(marriages)}`\n"
+            f"{prefix}• **Активных браков:** `{len(marriages)}`\n"
             f"• **Роль брака:** {role_txt}\n"
-            f"• **Категория любовных комнат:** {cat_txt}\n"
-            f"• **Канал логов браков:** {log_txt}\n\n"
-            "-# Стоимость брака и любовных комнат настраивается в `/economy-settings`."
+            f"• **Категория лаврум:** {cat_txt}\n"
+            f"• **Канал входа (триггер `00/01`):** {trig_txt}\n"
+            f"• **Канал логов браков:** {log_txt}\n"
+            f"• **Доступ к лаврумам:** {mode_txt}\n\n"
+            "-# Когда партнёр заходит в канал входа, бот создаёт закрытую комнату пары и перекидывает обоих супругов туда. Когда комната пустеет — она автоматически удаляется."
         )
         self.add_item(
             self.build_container(
-                "Браки • Настройка системы",
+                "Браки • Настройка системы и лаврум",
                 body,
                 self.caller,
                 MarryRoleSelectRow(),
                 MarryCatSelectRow(),
+                MarryTriggerSelectRow(),
                 MarryLogSelectRow(),
+                MarryManageButtonsRow(paid_mode=paid_mode),
             )
         )
 
@@ -490,25 +651,182 @@ class MarryManageView(NorisLayout):
 
 
 # ==============================================================================
-# Marry Cog
+# Marry Cog (with Join-to-Create Love Rooms)
 # ==============================================================================
 
 class MarryCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
+        self._room_locks: dict[tuple[int, int], asyncio.Lock] = {}
         self._couple_voice_loop.start()
 
     def cog_unload(self):
         self._couple_voice_loop.cancel()
+
+    def _get_lock(self, guild_id: int, marriage_id: int) -> asyncio.Lock:
+        key = (guild_id, marriage_id)
+        if key not in self._room_locks:
+            self._room_locks[key] = asyncio.Lock()
+        return self._room_locks[key]
+
+    async def _handle_trigger_join(self, member: discord.Member, trigger_ch: discord.VoiceChannel, settings: dict):
+        guild = member.guild
+        marriage = await get_user_marriage(guild.id, member.id)
+        if not marriage:
+            try:
+                await member.move_to(None, reason="Вход в канал любовных комнат без брака")
+            except (discord.Forbidden, discord.HTTPException):
+                pass
+            spawn_background(
+                safe_send_dm(
+                    member,
+                    f"{guild.name} • Любовные комнаты",
+                    f"Канал **{trigger_ch.name}** доступен только участникам, состоящим в браке (`/marry`).",
+                ),
+                label="loveroom_no_marry_dm",
+            )
+            return
+
+        now = int(time.time())
+        if settings.get("marry_room_paid"):
+            exp = marriage.get("love_room_expires_at")
+            if not exp or now >= int(exp):
+                try:
+                    await member.move_to(None, reason="Подписка на любовную комнату не оплачена")
+                except (discord.Forbidden, discord.HTTPException):
+                    pass
+                spawn_background(
+                    safe_send_dm(
+                        member,
+                        f"{guild.name} • Любовная комната не оплачена",
+                        "Чтобы заходить в любовную комнату, оплатите или продлите доступ в `/love-profile`.",
+                    ),
+                    label="loveroom_unpaid_dm",
+                )
+                return
+
+        lock = self._get_lock(guild.id, int(marriage["id"]))
+        async with lock:
+            # Перечитываем свежую запись под локом на случай одновременного входа обоих супругов
+            fresh = await get_user_marriage(guild.id, member.id)
+            if not fresh:
+                return
+
+            existing_vc = guild.get_channel(int(fresh["love_room_id"])) if fresh.get("love_room_id") else None
+            if isinstance(existing_vc, discord.VoiceChannel):
+                try:
+                    await member.move_to(existing_vc, reason="Переход в активную любовную комнату пары")
+                except (discord.Forbidden, discord.HTTPException):
+                    pass
+                return
+
+            cat_id = settings.get("marry_category_id")
+            cat = guild.get_channel(int(cat_id)) if cat_id else trigger_ch.category
+            room_name = _resolve_love_room_title(guild, fresh)
+
+            overwrites: dict[discord.Role | discord.Member, discord.PermissionOverwrite] = {
+                guild.default_role: discord.PermissionOverwrite(view_channel=True, connect=False),
+                guild.me: discord.PermissionOverwrite(
+                    view_channel=True,
+                    connect=True,
+                    manage_channels=True,
+                    move_members=True,
+                    manage_permissions=True,
+                ),
+            }
+            for uid in (int(fresh["user1_id"]), int(fresh["user2_id"])):
+                partner = guild.get_member(uid)
+                if partner:
+                    overwrites[partner] = discord.PermissionOverwrite(
+                        view_channel=True,
+                        connect=True,
+                        speak=True,
+                        stream=True,
+                        use_voice_activation=True,
+                    )
+
+            try:
+                vc = await guild.create_voice_channel(
+                    name=room_name,
+                    category=cat if isinstance(cat, discord.CategoryChannel) else None,
+                    user_limit=0,
+                    overwrites=overwrites,
+                    reason=f"Noris Marry: Join-to-Create лаврума пары #{fresh['id']}",
+                )
+            except (discord.Forbidden, discord.HTTPException):
+                return
+
+            await update_marriage(int(fresh["id"]), love_room_id=vc.id)
+
+            try:
+                await member.move_to(vc, reason="Перемещение в созданную любовную комнату")
+            except (discord.Forbidden, discord.HTTPException):
+                # Если участник успел выйти из триггера до перемещения — удаляем пустую комнату
+                await update_marriage(int(fresh["id"]), love_room_id=None)
+                try:
+                    await vc.delete(reason="Участник покинул голосовой канал до перемещения")
+                except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                    pass
+
+    @commands.Cog.listener()
+    async def on_ready(self):
+        # Очищаем пустые лаврумы, оставшиеся после перезапуска бота
+        for guild in list(self.bot.guilds):
+            marriages = await list_active_marriages(guild.id)
+            for m in marriages:
+                if not m.get("love_room_id"):
+                    continue
+                vc = guild.get_channel(int(m["love_room_id"]))
+                if vc is None:
+                    await update_marriage(int(m["id"]), love_room_id=None)
+                elif isinstance(vc, discord.VoiceChannel) and len([x for x in vc.members if not x.bot]) == 0:
+                    await update_marriage(int(m["id"]), love_room_id=None)
+                    try:
+                        await vc.delete(reason="Noris Marry: очистка пустой лаврумы после запуска")
+                    except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                        pass
+
+    @commands.Cog.listener()
+    async def on_voice_state_update(
+        self,
+        member: discord.Member,
+        before: discord.VoiceState,
+        after: discord.VoiceState,
+    ):
+        if member.bot:
+            return
+        guild = member.guild
+        settings = await get_main_settings(guild.id)
+        trig_id = settings.get("marry_trigger_channel_id")
+
+        # 1. Вход в канал-триггер (🤍 · Войти)
+        if trig_id and after.channel and after.channel.id == int(trig_id) and (not before.channel or before.channel.id != int(trig_id)):
+            await self._handle_trigger_join(member, after.channel, settings)
+
+        # 2. Выход из любовной комнаты — автоудаление, если оба супруга вышли
+        if before.channel and before.channel != after.channel:
+            m = await get_marriage_by_room_id(guild.id, before.channel.id)
+            if m and len([x for x in before.channel.members if not x.bot]) == 0:
+                lock = self._get_lock(guild.id, int(m["id"]))
+                async with lock:
+                    vc = guild.get_channel(before.channel.id)
+                    if vc and len([x for x in vc.members if not x.bot]) == 0:
+                        await update_marriage(int(m["id"]), love_room_id=None)
+                        try:
+                            await vc.delete(reason="Noris Marry: любовная комната опустела")
+                        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                            pass
 
     @tasks.loop(seconds=60)
     async def _couple_voice_loop(self):
         try:
             now = int(time.time())
             for guild in list(self.bot.guilds):
+                settings = await get_main_settings(guild.id)
+                paid_mode = bool(settings.get("marry_room_paid"))
                 marriages = await list_active_marriages(guild.id)
                 for m in marriages:
-                    # 1. Начисление совместного войс-онлайна
+                    # 1. Совместный голосовой онлайн пары
                     m1 = guild.get_member(int(m["user1_id"]))
                     m2 = guild.get_member(int(m["user2_id"]))
                     if (
@@ -519,10 +837,10 @@ class MarryCog(commands.Cog):
                     ):
                         await add_marriage_voice(int(m["id"]), 60)
 
-                    # 2. Удаление истёкшего лаврума
-                    if m.get("love_room_id") and m.get("love_room_expires_at") and now >= int(m["love_room_expires_at"]):
+                    # 2. Если включён платный режим и подписка истекла — закрываем комнату
+                    if paid_mode and m.get("love_room_id") and m.get("love_room_expires_at") and now >= int(m["love_room_expires_at"]):
                         await _cleanup_love_room(guild, m)
-                        await update_marriage(int(m["id"]), love_room_id=None, love_room_expires_at=None)
+                        await update_marriage(int(m["id"]), love_room_id=None)
         except Exception:
             traceback.print_exc()
 
@@ -562,7 +880,7 @@ class MarryCog(commands.Cog):
         msg = await interaction.followup.send(content=user.mention, view=view, wait=True)
         view.message = msg
 
-    @app_commands.command(name="love-profile", description="Показать любовный профиль пары")
+    @app_commands.command(name="love-profile", description="Показать любовный профиль пары и настроить лавруму")
     @app_commands.describe(user="Пользователь (оставьте пустым для вашего профиля)")
     async def love_profile_cmd(self, interaction: discord.Interaction, user: Optional[discord.Member] = None):
         if not interaction.guild or not isinstance(interaction.user, discord.Member):
@@ -626,7 +944,7 @@ class MarryCog(commands.Cog):
             ephemeral=True,
         )
 
-    @app_commands.command(name="marry-manage", description="Настройки системы браков и любовных комнат")
+    @app_commands.command(name="marry-manage", description="Настройки системы браков и Join-to-Create лаврум")
     @require_category("marry_manage")
     async def marry_manage_cmd(self, interaction: discord.Interaction):
         if not interaction.guild or not isinstance(interaction.user, discord.Member):

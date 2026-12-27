@@ -7,6 +7,8 @@ MAIN_DB = "noris_main.db"
 GUILD_SETTINGS_COLUMNS = {
     "marry_role_id",
     "marry_category_id",
+    "marry_trigger_channel_id",
+    "marry_room_paid",
     "marry_log_channel_id",
     "personal_role_anchor_id",
     "personal_role_max_holders",
@@ -30,6 +32,8 @@ async def init_main_db():
                 guild_id INTEGER PRIMARY KEY,
                 marry_role_id INTEGER,
                 marry_category_id INTEGER,
+                marry_trigger_channel_id INTEGER,
+                marry_room_paid INTEGER NOT NULL DEFAULT 0,
                 marry_log_channel_id INTEGER,
                 personal_role_anchor_id INTEGER,
                 personal_role_max_holders INTEGER NOT NULL DEFAULT 5,
@@ -113,6 +117,7 @@ async def init_main_db():
                 love_voice_seconds INTEGER NOT NULL DEFAULT 0,
                 bio TEXT NOT NULL DEFAULT '',
                 love_room_id INTEGER,
+                love_room_name TEXT NOT NULL DEFAULT '',
                 love_room_expires_at INTEGER,
                 active INTEGER NOT NULL DEFAULT 1
             );
@@ -210,6 +215,19 @@ async def init_main_db():
                 message_id INTEGER
             );
         ''')
+        # Миграции для существующей базы noris_main.db
+        async with db.execute("PRAGMA table_info(main_guild_settings)") as cur:
+            mgs_cols = {r["name"] for r in await cur.fetchall()}
+        if "marry_trigger_channel_id" not in mgs_cols:
+            await db.execute("ALTER TABLE main_guild_settings ADD COLUMN marry_trigger_channel_id INTEGER")
+        if "marry_room_paid" not in mgs_cols:
+            await db.execute("ALTER TABLE main_guild_settings ADD COLUMN marry_room_paid INTEGER NOT NULL DEFAULT 0")
+
+        async with db.execute("PRAGMA table_info(marriages)") as cur:
+            mar_cols = {r["name"] for r in await cur.fetchall()}
+        if "love_room_name" not in mar_cols:
+            await db.execute("ALTER TABLE marriages ADD COLUMN love_room_name TEXT NOT NULL DEFAULT ''")
+
         await db.commit()
 
 
@@ -514,7 +532,7 @@ async def delete_marriage(marriage_id: int) -> dict | None:
 
 
 async def update_marriage(marriage_id: int, **kwargs) -> dict | None:
-    allowed = {"love_balance", "love_voice_seconds", "bio", "love_room_id", "love_room_expires_at"}
+    allowed = {"love_balance", "love_voice_seconds", "bio", "love_room_id", "love_room_name", "love_room_expires_at"}
     updates = {k: v for k, v in kwargs.items() if k in allowed}
     if not updates:
         return None
@@ -523,6 +541,16 @@ async def update_marriage(marriage_id: int, **kwargs) -> dict | None:
         await db.execute(f"UPDATE marriages SET {set_clause} WHERE id = ?", (*updates.values(), marriage_id))
         await db.commit()
         async with db.execute("SELECT * FROM marriages WHERE id = ?", (marriage_id,)) as cur:
+            row = await cur.fetchone()
+    return dict(row) if row else None
+
+
+async def get_marriage_by_room_id(guild_id: int, channel_id: int) -> dict | None:
+    async with db_session(MAIN_DB) as db:
+        async with db.execute(
+            "SELECT * FROM marriages WHERE guild_id = ? AND love_room_id = ? AND active = 1 LIMIT 1",
+            (guild_id, channel_id),
+        ) as cur:
             row = await cur.fetchone()
     return dict(row) if row else None
 
