@@ -1,8 +1,8 @@
 import re
 import discord
+from core.style import resolve_sendable_channel, safe_defer, send_error_card
+from core.time_utils import parse_duration
 from bots.moderation.db import update_mod_config
-from bots.moderation.utils import parse_duration
-from core.style import safe_defer, send_error_card
 
 
 def fmt_role(guild: discord.Guild, role_id: int | None, *, warn_hierarchy: bool = False) -> str:
@@ -40,15 +40,13 @@ class SetPunishmentDurationModal(discord.ui.Modal):
     async def on_submit(self, interaction: discord.Interaction):
         if not await safe_defer(interaction):
             return
-
         ok, seconds = parse_duration(self.duration_input.value, allow_permanent=False)
         if not ok or not seconds:
             return await send_error_card(
                 interaction,
                 "Неверный формат длительности",
-                "Укажи положительную длительность в формате `30m`, `1h`, `1d`, `7d` (бессрочный срок здесь недоступен).",
+                "Укажи положительную длительность в формате `30m`, `1h`, `1d`, `7d`.",
             )
-
         await update_mod_config(interaction.guild.id, **{self.config_column: seconds})
         await self.panel.refresh(interaction)
 
@@ -67,7 +65,6 @@ class SetLogThreadModal(discord.ui.Modal, title="Указать ID канала 
     async def on_submit(self, interaction: discord.Interaction):
         if not await safe_defer(interaction):
             return
-
         matches = re.findall(r"\d{15,22}", self.thread_input.value.strip())
         if not matches:
             return await send_error_card(
@@ -75,29 +72,14 @@ class SetLogThreadModal(discord.ui.Modal, title="Указать ID канала 
                 "Неверный ID",
                 "Укажи корректный числовой **ID канала или ветки (поста форума)** либо ссылку на них.",
             )
-
         target_id = int(matches[-1])
         guild = interaction.guild
-        channel = guild.get_channel_or_thread(target_id)
-        if channel is None:
-            try:
-                channel = await guild.fetch_channel(target_id)
-            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-                channel = None
-
+        channel = await resolve_sendable_channel(guild, target_id)
         if channel is None or getattr(channel, "guild", None) != guild:
             return await send_error_card(
                 interaction,
                 "Канал / ветка не найдены",
-                f"Канал или ветка с ID `{target_id}` не найдены на этом сервере, либо у бота нет к ним доступа.",
+                f"Текстовый канал или ветка `{target_id}` не найдены либо недоступны боту.",
             )
-
-        if not isinstance(channel, (discord.Thread, discord.TextChannel)):
-            return await send_error_card(
-                interaction,
-                "Неверный тип канала",
-                "Укажи **ID текстового канала** или **ID поста (ветки)** внутри форума (не родительский форум-канал).",
-            )
-
         await update_mod_config(guild.id, **{self.panel.selected_log_slot: channel.id})
         await self.panel.refresh(interaction)

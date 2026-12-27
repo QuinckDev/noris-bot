@@ -130,15 +130,11 @@ class QuarantineListView(NorisLayout):
             self.page = self.total_pages
 
         start = (self.page - 1) * QUARANTINES_PER_PAGE
-        page_records = records[start:start + QUARANTINES_PER_PAGE]
-
+        page_records = records[start : start + QUARANTINES_PER_PAGE]
         notice_prefix = f"> {self.notice}\n\n" if self.notice else ""
 
         if not page_records:
-            body = (
-                f"{notice_prefix}"
-                "На сервере сейчас нет пользователей в активном карантине."
-            )
+            body = f"{notice_prefix}На сервере сейчас нет пользователей в активном карантине."
         else:
             blocks: list[str] = []
             for idx, rec in enumerate(page_records, start=start + 1):
@@ -153,7 +149,6 @@ class QuarantineListView(NorisLayout):
                 saved_roles = json.loads(rec.get("saved_roles") or "[]")
                 q_at = rec.get("quarantined_at")
                 time_line = f"\n• **Помещён:** <t:{int(q_at)}:f>" if q_at else ""
-
                 blocks.append(
                     f"**{idx}.** {user_line}\n"
                     f"• **Причина:** {action_label}\n"
@@ -197,8 +192,8 @@ class QuarantineCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
 
-    @app_commands.command(name="quarantine", description="Список активных пользователей в карантине Antinuke")
-    async def quarantine_cmd(self, interaction: discord.Interaction):
+    @app_commands.command(name="quarantines", description="Список активных пользователей в карантине Antinuke")
+    async def quarantines_cmd(self, interaction: discord.Interaction):
         if not interaction.guild or not isinstance(interaction.user, discord.Member):
             return
 
@@ -219,7 +214,7 @@ class QuarantineCog(commands.Cog):
             return await send_error_card(
                 interaction,
                 "Нет доступа",
-                "Команда `/quarantine` доступна пользователям с доступом к **Анти-нюку** (`/permissions`) или из списка пингов карантина.",
+                "Команда `/quarantines` доступна пользователям с доступом к **Анти-нюку** (`/permissions`) или из списка пингов карантина.",
             )
 
         view = QuarantineListView(guild, interaction.user, can_release=can_release)

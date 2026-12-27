@@ -1,19 +1,37 @@
 import os
 import asyncio
 import traceback
-from pathlib import Path
 import discord
 from discord import app_commands
 from discord.ext import commands
 from dotenv import load_dotenv
+from core.economy import init_economy_db
 from core.permissions import init_permissions_db
+from core.staff_engine import init_staff_db, register_staff_dynamic_items
 from core.style import send_error_card
 from bots.moderation.db import init_mod_db
-from bots.moderation.vacation_common import VacationDecisionButton
+from bots.moderation.cogs.privates import PrivateControlButton
+from bots.moderation.cogs.tickets import (
+    AppealDecisionButton,
+    AppealOpenButton,
+    CallClaimButton,
+    CallSpawnButton,
+    ReportActionButton,
+)
 
 load_dotenv()
 
-LEGACY_ROOT_COGS = {"setup.py", "staff_profiles.py", "history.py"}
+MOD_EXTENSIONS = [
+    "bots.moderation.cogs.staff_branches",
+    "bots.moderation.cogs.moderation_menu",
+    "bots.moderation.cogs.verification_menu",
+    "bots.moderation.cogs.settings",
+    "bots.moderation.cogs.history_view",
+    "bots.moderation.cogs.tickets",
+    "bots.moderation.cogs.privates",
+    "bots.moderation.cogs.utilities",
+    "bots.moderation.cogs.on_join",
+]
 
 
 class ModerationBot(commands.Bot):
@@ -24,19 +42,21 @@ class ModerationBot(commands.Bot):
     async def setup_hook(self):
         await init_mod_db()
         await init_permissions_db()
+        await init_economy_db()
+        await init_staff_db()
 
         self.tree.on_error = self._on_tree_error
-        self.add_dynamic_items(VacationDecisionButton)
+        register_staff_dynamic_items(self)
+        self.add_dynamic_items(
+            ReportActionButton,
+            AppealOpenButton,
+            AppealDecisionButton,
+            CallSpawnButton,
+            CallClaimButton,
+            PrivateControlButton,
+        )
 
-        cogs_root = Path(__file__).resolve().parent / "cogs"
-        for file in sorted(cogs_root.rglob("*.py")):
-            if file.name.startswith("_"):
-                continue
-            if file.parent == cogs_root and file.name in LEGACY_ROOT_COGS:
-                print(f"[Moderation] Пропуск устаревшего дубля кога: {file.relative_to(cogs_root)}")
-                continue
-            rel = file.relative_to(cogs_root).with_suffix("")
-            ext_name = "bots.moderation.cogs." + ".".join(rel.parts)
+        for ext_name in MOD_EXTENSIONS:
             await self.load_extension(ext_name)
 
         await self.tree.sync()

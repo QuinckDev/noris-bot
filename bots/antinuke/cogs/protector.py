@@ -24,13 +24,11 @@ class AntinukeProtector(commands.Cog):
     @commands.Cog.listener()
     async def on_ready(self):
         for guild in self.bot.guilds:
-            # 1. Удаляем из групп тех, кого уже нет на сервере
             member_ids = await get_group_member_ids(guild.id)
             absent = [uid for uid in member_ids if guild.get_member(uid) is None]
             if absent:
                 await remove_members_from_groups(guild.id, absent)
 
-            # 2. Проверяем активные карантины на случай, если кто-то перезашёл, пока бот был оффлайн
             quarantined_ids = await get_active_quarantined_user_ids(guild.id)
             for uid in quarantined_ids:
                 member = guild.get_member(uid)
@@ -70,7 +68,6 @@ class AntinukeProtector(commands.Cog):
         rollback_coro=None,
         force_rollback_coro=None,
     ) -> bool:
-        """Возвращает True, если действие заблокировано/сработал карантин."""
         ordered_role_ids = [
             r.id
             for r in sorted(executor.roles, key=lambda r: r.position, reverse=True)
@@ -97,7 +94,6 @@ class AntinukeProtector(commands.Cog):
             await quarantine_member(guild, executor, action_type, rule["group_name"])
             return True
 
-        # mode == 'limit'
         count = await record_and_count_action(guild.id, executor.id, action_type, rule["window"])
         limit = rule["limit"]
 
@@ -123,15 +119,26 @@ class AntinukeProtector(commands.Cog):
         await send_warning_card(guild, executor, action_type, count, limit, rule["group_name"])
         return False
 
-    # 1. Выдача / Снятие ролей + жёсткая фиксация карантина
+    # 1. Выдача/снятие ролей + фиксация карантина + перехват тайм-аутов
     @commands.Cog.listener()
     async def on_member_update(self, before: discord.Member, after: discord.Member):
+        guild = after.guild
+
+        # 1a. Перехват выдачи тайм-аута (communication_disabled_until)
+        if before.timed_out_until != after.timed_out_until and after.timed_out_until is not None:
+            executor = await self._find_executor(guild, discord.AuditLogAction.member_update, after.id)
+            if executor:
+                await self._process_violation(
+                    guild,
+                    executor,
+                    "member_kick",
+                    rollback_coro=after.timeout(None, reason="Antinuke: откат тайм-аута"),
+                )
+
         if before.roles == after.roles:
             return
 
-        guild = after.guild
-
-        # Если пользователь в карантине: возвращаем снятую роль карантина и удаляем любые выданные
+        # 1b. Если пользователь в карантине: жестко возвращаем роль карантина и снимаем лишние
         if await is_quarantined(guild.id, after.id):
             await enforce_quarantine_roles(guild, after, reason="Antinuke: защита карантина")
             return
@@ -233,7 +240,7 @@ class AntinukeProtector(commands.Cog):
                 rollback_coro=after.edit(overwrites=before.overwrites, name=before.name, reason="Antinuke: откат"),
             )
 
-    # 4. Баны, выход/кики, вход/возврат в карантин и добавление ботов
+    # 4. Баны, кики, возврат в карантин, добавление ботов
     @commands.Cog.listener()
     async def on_member_ban(self, guild: discord.Guild, user: discord.User):
         executor = await self._find_executor(guild, discord.AuditLogAction.ban, user.id)
@@ -244,16 +251,13 @@ class AntinukeProtector(commands.Cog):
 
     @commands.Cog.listener()
     async def on_member_remove(self, member: discord.Member):
-        # Автоудаление из личной группы Antinuke, так как пользователя больше нет на сервере
         await remove_members_from_groups(member.guild.id, [member.id])
-
         executor = await self._find_executor(member.guild, discord.AuditLogAction.kick, member.id)
         if executor:
             await self._process_violation(member.guild, executor, "member_kick")
 
     @commands.Cog.listener()
     async def on_member_join(self, member: discord.Member):
-        # Если пользователь находился в карантине до выхода — при перезаходе снимаем все роли и возвращаем карантин
         if await is_quarantined(member.guild.id, member.id):
             await enforce_quarantine_roles(
                 member.guild,

@@ -11,7 +11,6 @@ def _resolve_data_dir() -> Path:
     if env_dir:
         return Path(env_dir)
 
-    # На Amvera постоянное хранилище по умолчанию примонтировано в /data
     amvera_data = Path("/data")
     if amvera_data.is_dir() and os.access(amvera_data, os.W_OK):
         return amvera_data

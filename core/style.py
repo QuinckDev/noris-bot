@@ -4,7 +4,6 @@ import discord
 
 
 async def safe_defer(interaction: discord.Interaction, *, ephemeral: bool = False) -> bool:
-    """Мгновенно подтверждает взаимодействие (продлевая токен с 3 сек до 15 мин)."""
     if interaction.response.is_done():
         return True
     try:
@@ -15,7 +14,6 @@ async def safe_defer(interaction: discord.Interaction, *, ephemeral: bool = Fals
 
 
 def spawn_background(coro, *, label: str = "background_task") -> asyncio.Task:
-    """Запускает фоновую задачу без блокировки ответа пользователю и с перехватом ошибок."""
     async def _runner():
         try:
             await coro
@@ -24,6 +22,11 @@ def spawn_background(coro, *, label: str = "background_task") -> asyncio.Task:
             traceback.print_exc()
 
     return asyncio.create_task(_runner())
+
+
+def clean_inline(text: str | None, *, fallback: str = "—") -> str:
+    cleaned = " ".join((text or "").splitlines()).strip()
+    return cleaned.replace("**", r"\*\*") if cleaned else fallback
 
 
 class NorisLayout(discord.ui.LayoutView):
@@ -77,7 +80,6 @@ def noris_card(
 
 
 async def send_error_card(interaction: discord.Interaction, title: str, body: str):
-    """Безопасно отправляет эфемерную карточку ошибки до или после defer()."""
     card = noris_card(title, body, interaction.user)
     try:
         if interaction.response.is_done():
@@ -86,3 +88,67 @@ async def send_error_card(interaction: discord.Interaction, title: str, body: st
             await interaction.response.send_message(view=card, ephemeral=True)
     except (discord.NotFound, discord.HTTPException):
         pass
+
+
+async def send_info_card(
+    interaction: discord.Interaction,
+    title: str,
+    body: str,
+    *,
+    user: discord.abc.User | None = None,
+    ephemeral: bool = True,
+):
+    card = noris_card(title, body, user if user is not None else interaction.user)
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(view=card, ephemeral=ephemeral)
+        else:
+            await interaction.response.send_message(view=card, ephemeral=ephemeral)
+    except (discord.NotFound, discord.HTTPException):
+        pass
+
+
+async def safe_send_dm(user: discord.abc.User | None, title: str, body: str) -> bool:
+    if user is None:
+        return False
+    try:
+        await user.send(view=noris_card(title, body))
+        return True
+    except (discord.Forbidden, discord.HTTPException):
+        return False
+
+
+async def resolve_sendable_channel(guild: discord.Guild, channel_id: int | None):
+    if not channel_id:
+        return None
+    target = guild.get_channel_or_thread(channel_id)
+    if target is None:
+        try:
+            target = await guild.fetch_channel(channel_id)
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            return None
+    if not isinstance(target, (discord.Thread, discord.TextChannel)):
+        return None
+    if isinstance(target, discord.Thread) and target.archived:
+        try:
+            await target.edit(archived=False)
+        except (discord.Forbidden, discord.HTTPException):
+            return None
+    return target
+
+
+async def send_log_card(
+    guild: discord.Guild,
+    channel_id: int | None,
+    title: str,
+    body: str,
+    user: discord.abc.User | None = None,
+) -> bool:
+    target = await resolve_sendable_channel(guild, channel_id)
+    if target is None:
+        return False
+    try:
+        await target.send(view=noris_card(title, body, user))
+        return True
+    except (discord.Forbidden, discord.HTTPException):
+        return False

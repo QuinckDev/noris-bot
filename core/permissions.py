@@ -3,8 +3,8 @@ import sqlite3
 import discord
 from discord import app_commands
 from discord.ext import commands
-from core.database import DATA_DIR, get_db
-from core.style import NorisLayout, noris_card, safe_defer, send_error_card
+from core.database import DATA_DIR, db_session, get_db
+from core.style import NorisLayout, safe_defer, send_error_card
 
 PERMISSIONS_DB = "permissions.db"
 
@@ -14,51 +14,109 @@ PERMISSION_CATEGORIES: dict[str, dict[str, str]] = {
         "description": "Доступ к команде /permissions и выдаче прав другим участникам",
     },
     "antinuke": {
-        "label": "Анти-нюк (/antinuke, /quarantine)",
+        "label": "Анти-нюк (/antinuke, /quarantines)",
         "description": "Управление защитой сервера, панелью /antinuke и карантином",
     },
+    "economy": {
+        "label": "Экономика (/balance-manage, настройки, аукционы)",
+        "description": "Управление балансами, комиссией, магазином сервера и аукционами",
+    },
+    "giveaways": {
+        "label": "Розыгрыши и утилиты (/giveaway-create, /say)",
+        "description": "Создание/управление розыгрышами, /say, парсинг и массовая верификация",
+    },
+    "marry_manage": {
+        "label": "Браки и комнаты (/marry-manage, /room-manage)",
+        "description": "Администрирование браков, любовных профилей и личных комнат",
+    },
+    "recruitments": {
+        "label": "Наборы и заявки (/recruitments-*, /*-requests)",
+        "description": "Настройка наборов в стафф, публикация панелей и рассмотрение заявок",
+    },
     "moderation": {
-        "label": "Настройка модерации (/mod-setup)",
-        "description": "Доступ к настройке ролей, сроков и логов ветки модерации (/mod-setup)",
+        "label": "Настройка модерации (/moderation-settings)",
+        "description": "Настройка ролей, сроков, логов, вайтлиста, приваток и /clear",
     },
     "mod_manage": {
-        "label": "Управление модераторами (/mod-manage, отпуска)",
-        "description": "Доступ к /mod-manage, одобрению отпусков модерации и удалению истории",
+        "label": "Управление модераторами (/moderator-manage)",
+        "description": "Управление составом модерации, отпусками, заданиями, ЧС и историей",
     },
     "support": {
-        "label": "Настройка саппортов (/sup-setup)",
-        "description": "Доступ к настройке ролей верификации и логов ветки саппортов (/sup-setup)",
+        "label": "Настройка саппортов (/verification-settings)",
+        "description": "Настройка верификации, ролей и параметров ветки Support",
     },
     "sup_manage": {
-        "label": "Управление саппортами (/sup-manage, отпуска)",
-        "description": "Доступ к /sup-manage и одобрению отпусков саппортов",
+        "label": "Управление саппортами (/support-manage)",
+        "description": "Управление саппортами, уровнями, отпусками, заданиями и ЧС",
+    },
+    "creative": {
+        "label": "Настройка креативов (/creative-settings)",
+        "description": "Настройка ветки Creative, афиш и панели рассылки (/spawn-mailer)",
+    },
+    "creative_manage": {
+        "label": "Управление креативами (/creative-manage)",
+        "description": "Управление креативами, афишами, заданиями, отпусками и ЧС",
+    },
+    "closes": {
+        "label": "Настройка клозов (/closes-settings)",
+        "description": "Настройка каналов, логов и правил ветки Closes",
+    },
+    "closemod_manage": {
+        "label": "Управление клозмодами (/closemod-manage)",
+        "description": "Управление составом Closemod, заданиями, отпусками и ЧС",
+    },
+    "events": {
+        "label": "Настройка ивентов (/events-settings)",
+        "description": "Настройка каналов, логов и правил ветки Events",
+    },
+    "eventsmod_manage": {
+        "label": "Управление ивентмодами (/eventsmod-manage)",
+        "description": "Управление составом Eventsmod, заданиями, отпусками и ЧС",
+    },
+    "mafia": {
+        "label": "Настройка мафии (/mafia-settings, приоритеты)",
+        "description": "Настройка мафии, каналов, логов и приоритетов входа",
+    },
+    "mafiamod_manage": {
+        "label": "Управление мафиямодами (/mafiamod-manage)",
+        "description": "Управление составом Mafiamod, проверками, заданиями, отпусками и ЧС",
+    },
+    "stages": {
+        "label": "Трибуны (/stage-host, /stage-manage)",
+        "description": "Проведение, управление и настройка трибун сервера",
+    },
+    "tournaments": {
+        "label": "Турниры (/tournament-host, /tournament-manage)",
+        "description": "Организация, управление и настройка турниров",
+    },
+    "valorant": {
+        "label": "Valorant (/link-message, /valocheck-access)",
+        "description": "Управление привязкой Riot ID, разблокировками и доступом к Valocheck",
     },
 }
 
 
 async def init_permissions_db():
-    db = await get_db(PERMISSIONS_DB)
-    await db.executescript("""
-        CREATE TABLE IF NOT EXISTS permission_users (
-            guild_id INTEGER NOT NULL,
-            category TEXT NOT NULL,
-            user_id INTEGER NOT NULL,
-            PRIMARY KEY (guild_id, category, user_id)
-        );
+    async with db_session(PERMISSIONS_DB) as db:
+        await db.executescript("""
+            CREATE TABLE IF NOT EXISTS permission_users (
+                guild_id INTEGER NOT NULL,
+                category TEXT NOT NULL,
+                user_id INTEGER NOT NULL,
+                PRIMARY KEY (guild_id, category, user_id)
+            );
 
-        CREATE TABLE IF NOT EXISTS permission_roles (
-            guild_id INTEGER NOT NULL,
-            category TEXT NOT NULL,
-            role_id INTEGER NOT NULL,
-            PRIMARY KEY (guild_id, category, role_id)
-        );
-    """)
-    await db.commit()
-    await db.close()
+            CREATE TABLE IF NOT EXISTS permission_roles (
+                guild_id INTEGER NOT NULL,
+                category TEXT NOT NULL,
+                role_id INTEGER NOT NULL,
+                PRIMARY KEY (guild_id, category, role_id)
+            );
+        """)
+        await db.commit()
 
 
 async def is_user_quarantined(guild_id: int, user_id: int) -> bool:
-    """Проверяет активный карантин в общей папке data/ (без жёсткой привязки импортов)."""
     if not (DATA_DIR / "antinuke.db").exists():
         return False
     db = None
@@ -82,19 +140,18 @@ _is_user_quarantined = is_user_quarantined
 
 async def get_category_permissions(guild_id: int, category: str) -> tuple[list[int], list[int]]:
     await init_permissions_db()
-    db = await get_db(PERMISSIONS_DB)
-    async with db.execute(
-        "SELECT user_id FROM permission_users WHERE guild_id = ? AND category = ?",
-        (guild_id, category),
-    ) as cur:
-        users = [r["user_id"] for r in await cur.fetchall()]
+    async with db_session(PERMISSIONS_DB) as db:
+        async with db.execute(
+            "SELECT user_id FROM permission_users WHERE guild_id = ? AND category = ?",
+            (guild_id, category),
+        ) as cur:
+            users = [r["user_id"] for r in await cur.fetchall()]
 
-    async with db.execute(
-        "SELECT role_id FROM permission_roles WHERE guild_id = ? AND category = ?",
-        (guild_id, category),
-    ) as cur:
-        roles = [r["role_id"] for r in await cur.fetchall()]
-    await db.close()
+        async with db.execute(
+            "SELECT role_id FROM permission_roles WHERE guild_id = ? AND category = ?",
+            (guild_id, category),
+        ) as cur:
+            roles = [r["role_id"] for r in await cur.fetchall()]
     return users, roles
 
 
@@ -102,14 +159,13 @@ async def remove_user_from_all_permissions(guild_id: int, user_ids: Sequence[int
     if not user_ids:
         return
     await init_permissions_db()
-    db = await get_db(PERMISSIONS_DB)
-    placeholders = ",".join("?" for _ in user_ids)
-    await db.execute(
-        f"DELETE FROM permission_users WHERE guild_id = ? AND user_id IN ({placeholders})",
-        (guild_id, *user_ids),
-    )
-    await db.commit()
-    await db.close()
+    async with db_session(PERMISSIONS_DB) as db:
+        placeholders = ",".join("?" for _ in user_ids)
+        await db.execute(
+            f"DELETE FROM permission_users WHERE guild_id = ? AND user_id IN ({placeholders})",
+            (guild_id, *user_ids),
+        )
+        await db.commit()
 
 
 async def has_category_access(guild: discord.Guild, member: discord.Member, category: str) -> bool:
@@ -128,7 +184,6 @@ async def has_category_access(guild: discord.Guild, member: discord.Member, cate
 
 
 def require_category(category: str):
-    """Декоратор проверки доступа к закрытой категории команд (обходит права Administrator Discord)."""
     async def predicate(interaction: discord.Interaction) -> bool:
         if not interaction.guild or not isinstance(interaction.user, discord.Member):
             return False
@@ -158,30 +213,29 @@ class PermissionUsersRow(discord.ui.ActionRow["PermissionsPanelView"]):
         if not await safe_defer(interaction):
             return
 
-        db = await get_db(PERMISSIONS_DB)
         changed = False
-        for user in select.values:
-            if interaction.guild.get_member(user.id) is None:
-                continue
-            changed = True
-            async with db.execute(
-                "SELECT 1 FROM permission_users WHERE guild_id = ? AND category = ? AND user_id = ?",
-                (interaction.guild.id, self.view.category, user.id),
-            ) as cur:
-                exists = await cur.fetchone()
+        async with db_session(PERMISSIONS_DB) as db:
+            for user in select.values:
+                if interaction.guild.get_member(user.id) is None:
+                    continue
+                changed = True
+                async with db.execute(
+                    "SELECT 1 FROM permission_users WHERE guild_id = ? AND category = ? AND user_id = ?",
+                    (interaction.guild.id, self.view.category, user.id),
+                ) as cur:
+                    exists = await cur.fetchone()
 
-            if exists:
-                await db.execute(
-                    "DELETE FROM permission_users WHERE guild_id = ? AND category = ? AND user_id = ?",
-                    (interaction.guild.id, self.view.category, user.id),
-                )
-            else:
-                await db.execute(
-                    "INSERT OR IGNORE INTO permission_users (guild_id, category, user_id) VALUES (?, ?, ?)",
-                    (interaction.guild.id, self.view.category, user.id),
-                )
-        await db.commit()
-        await db.close()
+                if exists:
+                    await db.execute(
+                        "DELETE FROM permission_users WHERE guild_id = ? AND category = ? AND user_id = ?",
+                        (interaction.guild.id, self.view.category, user.id),
+                    )
+                else:
+                    await db.execute(
+                        "INSERT OR IGNORE INTO permission_users (guild_id, category, user_id) VALUES (?, ?, ?)",
+                        (interaction.guild.id, self.view.category, user.id),
+                    )
+            await db.commit()
 
         if not changed:
             return await send_error_card(interaction, "Ошибка", "Выбранных пользователей нет на сервере.")
@@ -207,26 +261,25 @@ class PermissionRolesRow(discord.ui.ActionRow["PermissionsPanelView"]):
                 "Роль `@everyone` нельзя добавить в закрытую категорию.",
             )
 
-        db = await get_db(PERMISSIONS_DB)
-        for role in valid_roles:
-            async with db.execute(
-                "SELECT 1 FROM permission_roles WHERE guild_id = ? AND category = ? AND role_id = ?",
-                (interaction.guild.id, self.view.category, role.id),
-            ) as cur:
-                exists = await cur.fetchone()
+        async with db_session(PERMISSIONS_DB) as db:
+            for role in valid_roles:
+                async with db.execute(
+                    "SELECT 1 FROM permission_roles WHERE guild_id = ? AND category = ? AND role_id = ?",
+                    (interaction.guild.id, self.view.category, role.id),
+                ) as cur:
+                    exists = await cur.fetchone()
 
-            if exists:
-                await db.execute(
-                    "DELETE FROM permission_roles WHERE guild_id = ? AND category = ? AND role_id = ?",
-                    (interaction.guild.id, self.view.category, role.id),
-                )
-            else:
-                await db.execute(
-                    "INSERT OR IGNORE INTO permission_roles (guild_id, category, role_id) VALUES (?, ?, ?)",
-                    (interaction.guild.id, self.view.category, role.id),
-                )
-        await db.commit()
-        await db.close()
+                if exists:
+                    await db.execute(
+                        "DELETE FROM permission_roles WHERE guild_id = ? AND category = ? AND role_id = ?",
+                        (interaction.guild.id, self.view.category, role.id),
+                    )
+                else:
+                    await db.execute(
+                        "INSERT OR IGNORE INTO permission_roles (guild_id, category, role_id) VALUES (?, ?, ?)",
+                        (interaction.guild.id, self.view.category, role.id),
+                    )
+            await db.commit()
         await self.view.refresh(interaction)
 
 
@@ -236,17 +289,16 @@ class PermissionActionsRow(discord.ui.ActionRow["PermissionsPanelView"]):
         if not await safe_defer(interaction):
             return
 
-        db = await get_db(PERMISSIONS_DB)
-        await db.execute(
-            "DELETE FROM permission_users WHERE guild_id = ? AND category = ?",
-            (interaction.guild.id, self.view.category),
-        )
-        await db.execute(
-            "DELETE FROM permission_roles WHERE guild_id = ? AND category = ?",
-            (interaction.guild.id, self.view.category),
-        )
-        await db.commit()
-        await db.close()
+        async with db_session(PERMISSIONS_DB) as db:
+            await db.execute(
+                "DELETE FROM permission_users WHERE guild_id = ? AND category = ?",
+                (interaction.guild.id, self.view.category),
+            )
+            await db.execute(
+                "DELETE FROM permission_roles WHERE guild_id = ? AND category = ?",
+                (interaction.guild.id, self.view.category),
+            )
+            await db.commit()
         await self.view.refresh(interaction)
 
 
@@ -256,6 +308,17 @@ class PermissionsPanelView(NorisLayout):
         self.guild = guild
         self.author = author
         self.category = category
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author.id:
+            await send_error_card(interaction, "Нет доступа", "Эта панель открыта другим пользователем.")
+            return False
+        if not interaction.guild or not isinstance(interaction.user, discord.Member):
+            return False
+        if not await has_category_access(interaction.guild, interaction.user, "permissions"):
+            await send_error_card(interaction, "Нет доступа", "Ваш доступ к `/permissions` был отозван.")
+            return False
+        return True
 
     async def build(self):
         self.clear_items()
@@ -292,10 +355,13 @@ class PermissionsPanelView(NorisLayout):
 
     async def refresh(self, interaction: discord.Interaction):
         await self.build()
-        if interaction.response.is_done():
-            await interaction.edit_original_response(view=self)
-        else:
-            await interaction.response.edit_message(view=self)
+        try:
+            if interaction.response.is_done():
+                await interaction.edit_original_response(view=self)
+            else:
+                await interaction.response.edit_message(view=self)
+        except (discord.NotFound, discord.HTTPException):
+            pass
 
 
 class PermissionsCog(commands.Cog):
@@ -304,7 +370,7 @@ class PermissionsCog(commands.Cog):
         self.categories = list(categories)
         self.permissions_cmd._params["category"].choices = [
             app_commands.Choice(
-                name=PERMISSION_CATEGORIES.get(cat, {"label": cat})["label"],
+                name=PERMISSION_CATEGORIES.get(cat, {"label": cat})["label"][:100],
                 value=cat,
             )
             for cat in self.categories[:25]
@@ -313,13 +379,12 @@ class PermissionsCog(commands.Cog):
     @commands.Cog.listener()
     async def on_ready(self):
         for guild in self.bot.guilds:
-            db = await get_db(PERMISSIONS_DB)
-            async with db.execute(
-                "SELECT DISTINCT user_id FROM permission_users WHERE guild_id = ?",
-                (guild.id,),
-            ) as cur:
-                user_ids = [r["user_id"] for r in await cur.fetchall()]
-            await db.close()
+            async with db_session(PERMISSIONS_DB) as db:
+                async with db.execute(
+                    "SELECT DISTINCT user_id FROM permission_users WHERE guild_id = ?",
+                    (guild.id,),
+                ) as cur:
+                    user_ids = [r["user_id"] for r in await cur.fetchall()]
 
             absent = [uid for uid in user_ids if guild.get_member(uid) is None]
             if absent:

@@ -25,3 +25,21 @@ services:
     command: python bots/moderation/main.py
     volumes:
       - ./data:/app/data
+
+  noris-creative:
+    build: .
+    container_name: noris_creative
+    restart: unless-stopped
+    env_file: .env
+    command: python bots/creative/main.py
+    volumes:
+      - ./data:/app/data
+
+  noris-events:
+    build: .
+    container_name: noris_events
+    restart: unless-stopped
+    env_file: .env
+    command: python bots/events/main.py
+    volumes:
+      - ./data:/app/data

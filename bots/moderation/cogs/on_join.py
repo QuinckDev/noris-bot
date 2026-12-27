@@ -49,7 +49,6 @@ class MemberEntryCog(commands.Cog):
         male_id = cfg.get("male_role_id")
         female_id = cfg.get("female_role_id")
         unverify_id = cfg.get("unverify_role_id")
-
         is_verified = (male_id and male_id in member_role_ids) or (female_id and female_id in member_role_ids)
 
         if not is_verified and not has_denial and unverify_id and unverify_id not in member_role_ids:

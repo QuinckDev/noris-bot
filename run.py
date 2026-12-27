@@ -10,11 +10,15 @@ from core.database import DATA_DIR
 from bots.noris_main.main import NorisMainBot
 from bots.antinuke.main import AntinukeBot
 from bots.moderation.main import ModerationBot
+from bots.creative.main import CreativeBot
+from bots.events.main import EventsBot
 
 BOT_REGISTRY = {
     "main": ("Noris Main", "TOKEN_MAIN", NorisMainBot),
     "antinuke": ("Antinuke", "TOKEN_ANTINUKE", AntinukeBot),
     "moderation": ("Moderation", "TOKEN_MOD", ModerationBot),
+    "creative": ("Creative", "TOKEN_CREATIVE", CreativeBot),
+    "events": ("Events", "TOKEN_EVENTS", EventsBot),
 }
 
 
@@ -43,7 +47,7 @@ async def _run_single_bot(name: str, token: str, bot_cls, stop_event: asyncio.Ev
         start_task = asyncio.create_task(bot.start(token))
         stop_task = asyncio.create_task(stop_event.wait())
         try:
-            done, pending = await asyncio.wait(
+            done, _ = await asyncio.wait(
                 {start_task, stop_task},
                 return_when=asyncio.FIRST_COMPLETED,
             )
@@ -95,8 +99,8 @@ async def main():
 
     if not to_launch:
         raise RuntimeError(
-            "Не задан ни один токен бота (TOKEN_MAIN, TOKEN_ANTINUKE, TOKEN_MOD). "
-            "Добавьте их в переменные окружения Amvera или в локальный .env."
+            "Не задан ни один токен бота (TOKEN_MAIN, TOKEN_ANTINUKE, TOKEN_MOD, TOKEN_CREATIVE, TOKEN_EVENTS). "
+            "Добавьте их в переменные окружения или в локальный .env."
         )
 
     stop_event = asyncio.Event()
@@ -105,7 +109,6 @@ async def main():
         try:
             loop.add_signal_handler(sig, stop_event.set)
         except NotImplementedError:
-            # Windows event loop fallback
             pass
 
     names_str = ", ".join(name for name, _, _ in to_launch)
