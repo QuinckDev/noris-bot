@@ -8,6 +8,7 @@ from discord.ext import commands
 from dotenv import load_dotenv
 from core.economy import init_economy_db
 from core.permissions import setup_permissions
+from core.staff_engine import init_staff_db
 from core.style import send_error_card
 from bots.noris_main.db import init_main_db
 from bots.noris_main.cogs.auctions import AuctionBidButton
@@ -29,6 +30,7 @@ class NorisMainBot(commands.Bot):
     async def setup_hook(self):
         await init_economy_db()
         await init_main_db()
+        await init_staff_db()
         await setup_permissions(self)
         self.tree.on_error = self._on_tree_error
 

@@ -1,3 +1,5 @@
+import asyncio
+import io
 import math
 import re
 import time
@@ -7,6 +9,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 from core.database import db_session
+from core.image_cards import fetch_image_bytes, render_economy_profile_card
 from core.economy import (
     ECONOMY_DB,
     add_balance,
@@ -729,16 +732,38 @@ class EconomyCog(commands.Cog):
                 "SELECT COUNT(*) + 1 AS rank FROM user_balances WHERE guild_id = ? AND balance > ?",
                 (interaction.guild.id, int(eco["balance"])),
             ) as cur:
-                rank = int((await cur.fetchone())["rank"])
+                b_rank = int((await cur.fetchone())["rank"])
+            async with db.execute(
+                "SELECT COUNT(*) + 1 AS rank FROM user_balances WHERE guild_id = ? AND voice_seconds > ?",
+                (interaction.guild.id, int(eco["voice_seconds"])),
+            ) as cur:
+                v_rank = int((await cur.fetchone())["rank"])
 
-        body = (
-            f"• **Пользователь:** {target.mention} (`{target.name}`)\n"
-            f"• **Баланс:** `{format_currency(int(eco['balance']), cfg)}`\n"
-            f"• **Место в топе:** `#{rank}`\n"
-            f"• **Времени в войсе:** `{format_voice_short(int(eco['voice_seconds']))}`\n"
-            f"• **Сообщений:** `{format_number(int(eco['messages_count']))}`"
+        in_voice = (
+            f"Сейчас в голосовом канале: {target.voice.channel.name}"
+            if isinstance(target, discord.Member) and target.voice and target.voice.channel
+            else "Сейчас не в голосовом канале"
         )
-        await interaction.followup.send(view=noris_card("Экономика • Баланс", body, target))
+        av_bytes = await fetch_image_bytes(target.display_avatar.with_size(256).url)
+        plain_bal = f"{format_number(int(eco['balance']))} {cfg.get('currency_name') or 'монет'}"
+        png_bytes = await asyncio.to_thread(
+            render_economy_profile_card,
+            title="Баланс",
+            username=target.name,
+            display_name=getattr(target, "display_name", target.name),
+            user_id=target.id,
+            balance_text=plain_bal,
+            balance_rank=b_rank,
+            voice_str=format_voice_short(int(eco["voice_seconds"])),
+            voice_rank=v_rank,
+            messages_text=format_number(int(eco["messages_count"])),
+            status_note=in_voice,
+            avatar_bytes=av_bytes,
+        )
+        fname = f"balance_{target.id}.png"
+        view = NorisLayout(timeout=None)
+        view.add_item(discord.ui.Container(discord.ui.MediaGallery(discord.MediaGalleryItem(media=f"attachment://{fname}")), accent_color=None))
+        await interaction.followup.send(view=view, file=discord.File(io.BytesIO(png_bytes), filename=fname))
 
     @app_commands.command(name="balance-manage", description="Выдать, снять или установить баланс пользователя")
     @app_commands.describe(
@@ -968,8 +993,14 @@ class EconomyCog(commands.Cog):
         if isinstance(target, discord.Member):
             await self.flush_member(interaction.guild, target)
 
+        cfg = await get_economy_config(interaction.guild.id)
         eco = await ensure_user_economy(interaction.guild.id, target.id)
         async with db_session(ECONOMY_DB) as db:
+            async with db.execute(
+                "SELECT COUNT(*) + 1 AS rank FROM user_balances WHERE guild_id = ? AND balance > ?",
+                (interaction.guild.id, int(eco["balance"])),
+            ) as cur:
+                b_rank = int((await cur.fetchone())["rank"])
             async with db.execute(
                 "SELECT COUNT(*) + 1 AS rank FROM user_balances WHERE guild_id = ? AND voice_seconds > ?",
                 (interaction.guild.id, int(eco["voice_seconds"])),
@@ -977,17 +1008,30 @@ class EconomyCog(commands.Cog):
                 v_rank = int((await cur.fetchone())["rank"])
 
         in_voice = (
-            f"Сейчас в {target.voice.channel.mention}"
+            f"Сейчас в голосовом канале: {target.voice.channel.name}"
             if isinstance(target, discord.Member) and target.voice and target.voice.channel
-            else "Не в голосовом канале"
+            else "Сейчас не в голосовом канале"
         )
-        body = (
-            f"• **Пользователь:** {target.mention} (`{target.name}`)\n"
-            f"• **Голосовой онлайн:** `{format_voice_short(int(eco['voice_seconds']))}` (Топ `#{v_rank}`)\n"
-            f"• **Отправлено сообщений:** `{format_number(int(eco['messages_count']))}`\n"
-            f"• **Статус войса:** {in_voice}"
+        av_bytes = await fetch_image_bytes(target.display_avatar.with_size(256).url)
+        plain_bal = f"{format_number(int(eco['balance']))} {cfg.get('currency_name') or 'монет'}"
+        png_bytes = await asyncio.to_thread(
+            render_economy_profile_card,
+            title="Онлайн",
+            username=target.name,
+            display_name=getattr(target, "display_name", target.name),
+            user_id=target.id,
+            balance_text=plain_bal,
+            balance_rank=b_rank,
+            voice_str=format_voice_short(int(eco["voice_seconds"])),
+            voice_rank=v_rank,
+            messages_text=format_number(int(eco["messages_count"])),
+            status_note=in_voice,
+            avatar_bytes=av_bytes,
         )
-        await interaction.followup.send(view=noris_card("Онлайн пользователя", body, target))
+        fname = f"online_{target.id}.png"
+        view = NorisLayout(timeout=None)
+        view.add_item(discord.ui.Container(discord.ui.MediaGallery(discord.MediaGalleryItem(media=f"attachment://{fname}")), accent_color=None))
+        await interaction.followup.send(view=view, file=discord.File(io.BytesIO(png_bytes), filename=fname))
 
 
 async def setup(bot: commands.Bot):

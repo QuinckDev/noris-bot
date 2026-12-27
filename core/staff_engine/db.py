@@ -11,6 +11,7 @@ BRANCH_CONFIG_COLUMNS = {
     "vacation_role_id",
     "blacklist_role_id",
     "log_manage_channel_id",
+    "log_warns_channel_id",
     "log_vacation_channel_id",
     "log_timeoff_channel_id",
     "log_task_channel_id",
@@ -49,6 +50,7 @@ async def init_staff_db():
                 vacation_role_id INTEGER,
                 blacklist_role_id INTEGER,
                 log_manage_channel_id INTEGER,
+                log_warns_channel_id INTEGER,
                 log_vacation_channel_id INTEGER,
                 log_timeoff_channel_id INTEGER,
                 log_task_channel_id INTEGER,
@@ -182,8 +184,55 @@ async def init_staff_db():
                 price_points INTEGER NOT NULL,
                 purchased_at INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS staff_global_config (
+                guild_id INTEGER PRIMARY KEY,
+                global_staff_role_id INTEGER
+            );
         """)
+
+        # Миграция для существующей БД staff_system.db
+        async with db.execute("PRAGMA table_info(staff_branch_config)") as cur:
+            cfg_cols = {row["name"] for row in await cur.fetchall()}
+        if "log_warns_channel_id" not in cfg_cols:
+            await db.execute("ALTER TABLE staff_branch_config ADD COLUMN log_warns_channel_id INTEGER")
+
         await db.commit()
+
+
+
+# ------------------------------------------------------------------------------
+# Global Staff Role Config (shared across all 6 branches)
+# ------------------------------------------------------------------------------
+
+async def get_global_staff_config(guild_id: int) -> dict:
+    async with db_session(STAFF_DB) as db:
+        await db.execute("INSERT OR IGNORE INTO staff_global_config (guild_id) VALUES (?)", (guild_id,))
+        await db.commit()
+        async with db.execute("SELECT * FROM staff_global_config WHERE guild_id = ?", (guild_id,)) as cur:
+            return dict(await cur.fetchone())
+
+
+async def update_global_staff_config(guild_id: int, *, global_staff_role_id: int | None) -> dict:
+    async with db_session(STAFF_DB) as db:
+        await db.execute("INSERT OR IGNORE INTO staff_global_config (guild_id) VALUES (?)", (guild_id,))
+        await db.execute(
+            "UPDATE staff_global_config SET global_staff_role_id = ? WHERE guild_id = ?",
+            (global_staff_role_id, guild_id),
+        )
+        await db.commit()
+        async with db.execute("SELECT * FROM staff_global_config WHERE guild_id = ?", (guild_id,)) as cur:
+            return dict(await cur.fetchone())
+
+
+async def get_all_branch_staff_role_ids(guild_id: int) -> set[int]:
+    """Возвращает ID всех основных ролей веток (Moderator, Support, Creative, Closemod, Eventsmod, Mafiamod)."""
+    async with db_session(STAFF_DB) as db:
+        async with db.execute(
+            "SELECT staff_role_id FROM staff_branch_config WHERE guild_id = ? AND staff_role_id IS NOT NULL",
+            (guild_id,),
+        ) as cur:
+            return {int(r["staff_role_id"]) for r in await cur.fetchall()}
 
 
 # ------------------------------------------------------------------------------

@@ -397,6 +397,31 @@ class TrnPingPickRow(discord.ui.ActionRow["TournamentsSettingsView"]):
         await self.view.refresh(interaction)
 
 
+
+class TrnAutoForumRow(discord.ui.ActionRow["TournamentsSettingsView"]):
+    @discord.ui.button(label="Автосоздать форум логов турниров", style=discord.ButtonStyle.success)
+    async def on_auto(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await safe_defer(interaction):
+            return
+        guild = interaction.guild
+        if "COMMUNITY" not in guild.features:
+            return await send_error_card(interaction, "Требуется Сообщество", "Включите режим Сообщества в настройках сервера Discord.")
+        overwrites = {
+            guild.default_role: discord.PermissionOverwrite(view_channel=False),
+            guild.me: discord.PermissionOverwrite(
+                view_channel=True, send_messages=True, send_messages_in_threads=True,
+                create_public_threads=True, manage_threads=True,
+            ),
+        }
+        try:
+            forum = await guild.create_forum(name="логи-турниров", overwrites=overwrites, topic="Форум логов турниров • Noris")
+            created = await forum.create_thread(name="Итоги и логи турниров", content="Ветка логов завершённых турниров и победителей.")
+            await update_tournament_config(guild.id, log_channel_id=created.thread.id)
+        except (discord.Forbidden, discord.HTTPException):
+            return await send_error_card(interaction, "Ошибка прав", "Не удалось создать форум.")
+        await self.view.refresh(interaction)
+
+
 class TournamentsSettingsView(NorisLayout):
     def __init__(self, guild: discord.Guild, caller: discord.Member):
         super().__init__(timeout=300)
@@ -428,6 +453,7 @@ class TournamentsSettingsView(NorisLayout):
                 TrnCatPickRow(),
                 TrnLogPickRow(),
                 TrnPingPickRow(),
+                TrnAutoForumRow(),
             )
         )
 

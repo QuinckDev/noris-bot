@@ -1,6 +1,6 @@
 import re
 import time
-from typing import Optional
+from typing import Optional, Union
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -27,6 +27,7 @@ from bots.moderation.db import (
     set_appeal_message,
     set_call_message,
     set_report_message,
+    update_mod_config,
     update_report,
 )
 from bots.moderation.utils import is_moderator_staff, is_support_staff
@@ -343,7 +344,11 @@ class CallSubmitModal(discord.ui.Modal, title="Вызов модератора /
         if target_ch is None:
             return await send_error_card(interaction, "Не настроено", "Канал вызовов не настроен в `/moderation-settings`.")
 
-        vc_id = member.voice.channel.id if (isinstance(member, discord.Member) and member.voice and member.voice.channel) else None
+        vc_id = None
+        if isinstance(member, discord.Member) and member.voice and member.voice.channel:
+            vc_id = member.voice.channel.id
+        elif isinstance(interaction.channel, (discord.VoiceChannel, discord.StageChannel)):
+            vc_id = interaction.channel.id
         rec = await create_call(guild.id, member.id, vc_id, self.topic_in.value)
         mod_rid = cfg.get("moderator_role_id")
         ping = f"<@&{mod_rid}>" if mod_rid else None
@@ -374,9 +379,8 @@ class CallSpawnButton(
     def __init__(self):
         super().__init__(
             discord.ui.Button(
-                label="Вызвать модератора",
-                style=discord.ButtonStyle.danger,
-                emoji="🔔",
+                label="Вызвать модераторов",
+                style=discord.ButtonStyle.secondary,
                 custom_id="noris_call:open",
             )
         )
@@ -529,38 +533,74 @@ class TicketsCog(commands.Cog):
             ephemeral=True,
         )
 
-    @app_commands.command(name="spawn-calls", description="Опубликовать панель экстренного вызова модератора")
-    @app_commands.describe(channel="Канал публикации (пусто = текущий канал)", text="Дополнительный текст панели")
+    @staticmethod
+    def _build_voice_call_panel(custom_text: str | None = None) -> discord.ui.LayoutView:
+        body = custom_text or (
+            "Если вашему общению мешает какой-то из участников голосового канала, "
+            "позовите модерацию кнопкой ниже или напишите жалобу на пользователя следующей командой:\n"
+            "```\n/report <пользователь>\n```\n"
+            "> Вызов модерации без причины понесёт за собой наказание"
+        )
+        view = discord.ui.LayoutView(timeout=None)
+        view.add_item(discord.ui.Container(discord.ui.TextDisplay(body), accent_color=None))
+        view.add_item(discord.ui.ActionRow(CallSpawnButton()))
+        return view
+
+    @commands.Cog.listener()
+    async def on_guild_channel_create(self, channel: discord.abc.GuildChannel):
+        if not isinstance(channel, discord.VoiceChannel) or not channel.category_id:
+            return
+        cfg = await get_mod_config(channel.guild.id)
+        if cfg.get("calls_voice_category_id") and int(cfg["calls_voice_category_id"]) == channel.category_id:
+            try:
+                await channel.send(view=self._build_voice_call_panel())
+            except (discord.Forbidden, discord.HTTPException):
+                pass
+
+    @app_commands.command(name="spawn-calls", description="Опубликовать панель вызова модерации в канал или во все войсы категории")
+    @app_commands.describe(
+        category="Категория голосовых каналов (например: — · Общение) — отправит в чат каждого войса",
+        channel="Или один конкретный текстовый / голосовой канал",
+        text="Свой текст панели (опционально)",
+    )
     @require_category("moderation")
     async def spawn_calls_cmd(
         self,
         interaction: discord.Interaction,
-        channel: Optional[discord.TextChannel] = None,
+        category: Optional[discord.CategoryChannel] = None,
+        channel: Optional[Union[discord.TextChannel, discord.VoiceChannel]] = None,
         text: Optional[str] = None,
     ):
         if not interaction.guild:
             return
         if not await safe_defer(interaction, ephemeral=True):
             return
-        target_ch = channel or interaction.channel
-        if not isinstance(target_ch, (discord.TextChannel, discord.Thread)):
-            return await send_error_card(interaction, "Ошибка", "Выберите текстовый канал.")
 
-        body = text or (
-            "Произошёл конфликт в голосовом канале, мешают общаться или нужна срочная помощь стаффа?\n"
-            "Нажмите кнопку ниже — свободный модератор получит уведомление и подключится к вашему каналу."
-        )
-        view = discord.ui.LayoutView(timeout=None)
-        view.add_item(
-            discord.ui.Container(
-                discord.ui.TextDisplay(f"### 🔔 Вызов модерации • {interaction.guild.name}\n{body}"),
-                discord.ui.Separator(),
-                discord.ui.ActionRow(CallSpawnButton()),
-                accent_color=None,
+        if category is not None:
+            await update_mod_config(interaction.guild.id, calls_voice_category_id=category.id)
+            sent = 0
+            for vc in category.voice_channels:
+                try:
+                    await vc.send(view=self._build_voice_call_panel(text))
+                    sent += 1
+                except (discord.Forbidden, discord.HTTPException):
+                    pass
+            return await interaction.followup.send(
+                view=noris_card(
+                    "Панели вызовов опубликованы",
+                    f"Отправлено в встроенный чат **{sent}/{len(category.voice_channels)}** голосовых каналов категории **{category.name}**.\n"
+                    "-# Новые войсы в этой категории будут получать панель автоматически.",
+                    interaction.user,
+                ),
+                ephemeral=True,
             )
-        )
+
+        target_ch = channel or interaction.channel
+        if not isinstance(target_ch, (discord.TextChannel, discord.VoiceChannel, discord.Thread)):
+            return await send_error_card(interaction, "Ошибка", "Выберите текстовый/голосовой канал или категорию войсов.")
+
         try:
-            await target_ch.send(view=view)
+            await target_ch.send(view=self._build_voice_call_panel(text))
         except (discord.Forbidden, discord.HTTPException):
             return await send_error_card(interaction, "Ошибка прав", f"Не удалось отправить панель в {target_ch.mention}.")
 

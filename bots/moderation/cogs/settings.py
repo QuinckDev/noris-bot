@@ -146,6 +146,61 @@ class ModLogButtonsRow(discord.ui.ActionRow["ModerationSettingsView"]):
         await update_mod_config(interaction.guild.id, **{self.view.selected_log_slot: None})
         await self.view.refresh(interaction)
 
+    @discord.ui.button(label="Автосоздать форум и посты", style=discord.ButtonStyle.success)
+    async def on_auto_forum(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await safe_defer(interaction):
+            return
+        guild = interaction.guild
+        if "COMMUNITY" not in guild.features:
+            return await send_error_card(
+                interaction,
+                "Требуется Сообщество (Community)",
+                "Включите режим Сообщества в настройках сервера Discord или укажите ID каналов вручную.",
+            )
+        cfg = await get_mod_config(guild.id)
+        posts = [
+            ("log_ban_thread_id", "Блокировки (ban)", "Ветка логов блокировок (`ban`)."),
+            ("log_cmute_thread_id", "Текстовые муты (c.mute)", "Ветка логов текстовых мутов (`c.mute`)."),
+            ("log_vmute_thread_id", "Голосовые муты (v.mute)", "Ветка логов голосовых мутов (`v.mute`)."),
+            ("log_remark_thread_id", "Замечания", "Ветка логов замечаний."),
+            ("log_warn_thread_id", "Предупреждения", "Ветка логов предупреждений."),
+            ("log_gender_thread_id", "Смена гендера и ников", "Ветка логов смены гендера и никнеймов."),
+            ("log_suspend_thread_id", "Отстранения от каналов", "Ветка логов отстранений от каналов."),
+            ("log_reports_channel_id", "Жалобы (/report)", "Ветка поступающих жалоб на участников."),
+            ("log_appeals_channel_id", "Апелляции (/appeals)", "Ветка заявок на обжалование наказаний."),
+            ("log_calls_channel_id", "Вызовы модерации", "Ветка экстренных вызовов из голосовых каналов."),
+        ]
+        missing = [p for p in posts if not cfg.get(p[0])]
+        if not missing:
+            return await send_error_card(interaction, "Уже настроено", "Все основные ветки логов модерации уже привязаны.")
+
+        overwrites = {
+            guild.default_role: discord.PermissionOverwrite(view_channel=False),
+            guild.me: discord.PermissionOverwrite(
+                view_channel=True, send_messages=True, send_messages_in_threads=True,
+                create_public_threads=True, manage_threads=True,
+            ),
+        }
+        mod_r = guild.get_role(cfg.get("moderator_role_id")) if cfg.get("moderator_role_id") else None
+        if mod_r:
+            overwrites[mod_r] = discord.PermissionOverwrite(view_channel=True, send_messages_in_threads=True)
+
+        try:
+            forum = await guild.create_forum(name="логи-модерации", overwrites=overwrites, topic="Форум логов модерации • Noris")
+        except (discord.Forbidden, discord.HTTPException):
+            return await send_error_card(interaction, "Ошибка прав", "Не удалось создать форум («Управление каналами»).")
+
+        updates = {}
+        for col, title, starter in missing:
+            try:
+                created = await forum.create_thread(name=title, content=starter)
+                updates[col] = created.thread.id
+            except (discord.Forbidden, discord.HTTPException):
+                pass
+        if updates:
+            await update_mod_config(guild.id, **updates)
+        await self.view.refresh(interaction)
+
 
 class ModerationSettingsView(NorisLayout):
     def __init__(self, guild: discord.Guild, author: discord.Member):
@@ -316,6 +371,53 @@ class VerifyLogButtonsRow(discord.ui.ActionRow["VerificationSettingsView"]):
         if not await safe_defer(interaction):
             return
         await update_mod_config(interaction.guild.id, **{self.view.selected_log_slot: None})
+        await self.view.refresh(interaction)
+
+    @discord.ui.button(label="Автосоздать форум и посты", style=discord.ButtonStyle.success)
+    async def on_auto_forum(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await safe_defer(interaction):
+            return
+        guild = interaction.guild
+        if "COMMUNITY" not in guild.features:
+            return await send_error_card(
+                interaction,
+                "Требуется Сообщество (Community)",
+                "Включите режим Сообщества в настройках сервера Discord или укажите ID веток вручную.",
+            )
+        cfg = await get_mod_config(guild.id)
+        posts = [
+            ("log_verify_thread_id", "Верификации", "Ветка логов пройденных верификаций."),
+            ("log_denial_thread_id", "Недопуски", "Ветка логов недопусков на верификации."),
+        ]
+        missing = [p for p in posts if not cfg.get(p[0])]
+        if not missing:
+            return await send_error_card(interaction, "Уже настроено", "Ветки логов верификации уже привязаны.")
+
+        overwrites = {
+            guild.default_role: discord.PermissionOverwrite(view_channel=False),
+            guild.me: discord.PermissionOverwrite(
+                view_channel=True, send_messages=True, send_messages_in_threads=True,
+                create_public_threads=True, manage_threads=True,
+            ),
+        }
+        sup_r = guild.get_role(cfg.get("support_role_id")) if cfg.get("support_role_id") else None
+        if sup_r:
+            overwrites[sup_r] = discord.PermissionOverwrite(view_channel=True, send_messages_in_threads=True)
+
+        try:
+            forum = await guild.create_forum(name="логи-верификации", overwrites=overwrites, topic="Форум логов верификации • Noris")
+        except (discord.Forbidden, discord.HTTPException):
+            return await send_error_card(interaction, "Ошибка прав", "Не удалось создать форум («Управление каналами»).")
+
+        updates = {}
+        for col, title, starter in missing:
+            try:
+                created = await forum.create_thread(name=title, content=starter)
+                updates[col] = created.thread.id
+            except (discord.Forbidden, discord.HTTPException):
+                pass
+        if updates:
+            await update_mod_config(guild.id, **updates)
         await self.view.refresh(interaction)
 
 

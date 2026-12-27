@@ -273,7 +273,7 @@ class PersonalRoomsCog(commands.Cog):
         self,
         interaction: discord.Interaction,
         name: str,
-        limit: app_commands.Range[int, 0, 99] = 5,
+        limit: app_commands.Range[int, 0, 99] = 0,
     ):
         if not interaction.guild or not isinstance(interaction.user, discord.Member):
             return
@@ -315,14 +315,16 @@ class PersonalRoomsCog(commands.Cog):
                     f"Нужно `{format_currency(price, eco_cfg)}`, на балансе `{format_currency(bal, eco_cfg)}`.",
                 )
 
+        clean_name = name.strip()[:60]
+        formatted_name = clean_name if clean_name.startswith("·") else f"· {clean_name}"
         overwrites = {
-            interaction.guild.default_role: discord.PermissionOverwrite(view_channel=True, connect=True),
+            interaction.guild.default_role: discord.PermissionOverwrite(view_channel=True, connect=False),
             interaction.guild.me: discord.PermissionOverwrite(view_channel=True, connect=True, manage_channels=True, move_members=True),
             interaction.user: discord.PermissionOverwrite(view_channel=True, connect=True, speak=True, manage_channels=True, move_members=True),
         }
         try:
             vc = await interaction.guild.create_voice_channel(
-                name=name.strip()[:64],
+                name=formatted_name,
                 category=cat,
                 user_limit=limit,
                 overwrites=overwrites,
@@ -333,6 +335,7 @@ class PersonalRoomsCog(commands.Cog):
 
         expires_at = int(time.time()) + days * 86400
         await create_personal_room(interaction.guild.id, interaction.user.id, vc.id, vc.name, limit, expires_at)
+        await update_personal_room(interaction.guild.id, vc.id, is_locked=1)
 
         await interaction.followup.send(
             view=noris_card(

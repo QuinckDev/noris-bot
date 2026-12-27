@@ -438,8 +438,11 @@ class ActSettingsBtnsRow(discord.ui.ActionRow["ActivitySettingsView"]):
         b_sw.callback = self.on_switch
         b_num = discord.ui.Button(label="Слоты и награда", style=discord.ButtonStyle.primary)
         b_num.callback = self.on_num
+        b_for = discord.ui.Button(label="Автосоздать форум логов", style=discord.ButtonStyle.success)
+        b_for.callback = self.on_auto_forum
         self.add_item(b_sw)
         self.add_item(b_num)
+        self.add_item(b_for)
 
     async def on_switch(self, interaction: discord.Interaction):
         if not await safe_defer(interaction):
@@ -450,6 +453,28 @@ class ActSettingsBtnsRow(discord.ui.ActionRow["ActivitySettingsView"]):
     async def on_num(self, interaction: discord.Interaction):
         cfg = await get_activity_config(interaction.guild.id, self.view.kind)
         await interaction.response.send_modal(ActivityNumericModal(self.view, cfg))
+
+    async def on_auto_forum(self, interaction: discord.Interaction):
+        if not await safe_defer(interaction):
+            return
+        guild = interaction.guild
+        meta = KIND_META[self.view.kind]
+        if "COMMUNITY" not in guild.features:
+            return await send_error_card(interaction, "Требуется Сообщество", "Включите режим Сообщества в настройках сервера Discord.")
+        overwrites = {
+            guild.default_role: discord.PermissionOverwrite(view_channel=False),
+            guild.me: discord.PermissionOverwrite(
+                view_channel=True, send_messages=True, send_messages_in_threads=True,
+                create_public_threads=True, manage_threads=True,
+            ),
+        }
+        try:
+            forum = await guild.create_forum(name=f"логи-{self.view.kind}", overwrites=overwrites, topic=f"Форум логов направления {meta['ru']} • Noris")
+            created = await forum.create_thread(name=f"Логи и баны ({meta['ru']})", content=f"Основная ветка логов игр, банов и штрафов направления {meta['ru']}.")
+            await update_activity_config(guild.id, self.view.kind, log_channel_id=created.thread.id)
+        except (discord.Forbidden, discord.HTTPException):
+            return await send_error_card(interaction, "Ошибка прав", "Не удалось создать форум-канал («Управление каналами»).")
+        await self.view.refresh(interaction)
 
 
 class ActivitySettingsView(NorisLayout):

@@ -1,10 +1,13 @@
 import asyncio
+import io
 import time
+from datetime import datetime
 import traceback
 from typing import Optional
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
+from core.image_cards import fetch_image_bytes, render_love_profile_card
 from core.economy import (
     format_currency,
     get_balance,
@@ -390,6 +393,7 @@ class LoveProfileView(NorisLayout):
         self.target = target
         self.marriage = marriage
         self.notice: str | None = None
+        self.card_file: discord.File | None = None
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id not in (int(self.marriage["user1_id"]), int(self.marriage["user2_id"])):
@@ -432,26 +436,61 @@ class LoveProfileView(NorisLayout):
         bio_line = f"\n> {clean_inline(m.get('bio'))}" if m.get("bio") else ""
         prefix = f"> {self.notice}\n\n" if self.notice else ""
 
-        body = (
-            f"{prefix}💞 **Пара:** <@{m['user1_id']}> ❤️ <@{m['user2_id']}>{bio_line}\n\n"
-            f"• **Вместе:** `{days_together}` дн. (с <t:{int(m['married_at'])}:D>)\n"
-            f"• **Семейный банк:** `{format_currency(int(m['love_balance']), eco_cfg)}`\n"
-            f"• **Совместный онлайн в войсе:** `{format_voice_short(int(m['love_voice_seconds']))}`\n"
-            f"• **Название лаврумы:** `{clean_inline(room_title)}`\n"
-            f"• **Любовная комната:** {room_status}{sub_line}"
+        u1 = self.guild.get_member(int(m["user1_id"]))
+        u2 = self.guild.get_member(int(m["user2_id"]))
+        n1 = u1.display_name if u1 else f"ID {m['user1_id']}"
+        n2 = u2.display_name if u2 else f"ID {m['user2_id']}"
+        av1, av2 = await asyncio.gather(
+            fetch_image_bytes(u1.display_avatar.with_size(256).url if u1 else None),
+            fetch_image_bytes(u2.display_avatar.with_size(256).url if u2 else None),
         )
+        married_date = datetime.fromtimestamp(int(m["married_at"])).strftime("%d.%m.%Y")
+        plain_room_st = (
+            "Открыта сейчас"
+            if room_ch
+            else ("Требуется оплата" if (paid_mode and not has_sub) else "Зайдите в канал входа")
+        )
+        plain_bal = f"{int(m['love_balance']):,}".replace(",", " ") + f" {eco_cfg.get('currency_name') or 'монет'}"
+
+        png_bytes = await asyncio.to_thread(
+            render_love_profile_card,
+            marriage_id=int(m["id"]),
+            name1=n1,
+            name2=n2,
+            days_together=days_together,
+            married_date=married_date,
+            love_balance=plain_bal,
+            voice_str=format_voice_short(int(m["love_voice_seconds"])),
+            room_name=room_title,
+            room_status=plain_room_st,
+            bio=m.get("bio") or "",
+            avatar1_bytes=av1,
+            avatar2_bytes=av2,
+        )
+        filename = f"love_profile_{m['id']}.png"
+        self.card_file = discord.File(io.BytesIO(png_bytes), filename=filename)
 
         is_partner = self.caller.id in (int(m["user1_id"]), int(m["user2_id"]))
         rows = [LoveProfileActionsRow(paid_mode=paid_mode, has_active_sub=has_sub)] if is_partner else []
-        self.add_item(self.build_container(f"Noris • Любовный профиль #{m['id']}", body, self.target, *rows))
+
+        items: list[discord.ui.Item] = [
+            discord.ui.MediaGallery(discord.MediaGalleryItem(media=f"attachment://{filename}"))
+        ]
+        if self.notice:
+            items.append(discord.ui.TextDisplay(f"> {self.notice}"))
+        if rows:
+            items.append(discord.ui.Separator())
+            items.extend(rows)
+        self.add_item(discord.ui.Container(*items, accent_color=None))
 
     async def refresh(self, interaction: discord.Interaction):
         await self.build()
         try:
+            attachments = [self.card_file] if self.card_file else []
             if interaction.response.is_done():
-                await interaction.edit_original_response(view=self)
+                await interaction.edit_original_response(view=self, attachments=attachments)
             else:
-                await interaction.response.edit_message(view=self)
+                await interaction.response.edit_message(view=self, attachments=attachments)
         except (discord.NotFound, discord.HTTPException):
             pass
 
@@ -894,7 +933,7 @@ class MarryCog(commands.Cog):
 
         view = LoveProfileView(interaction.guild, interaction.user, target, m)
         await view.build()
-        await interaction.followup.send(view=view)
+        await interaction.followup.send(view=view, file=view.card_file)
 
     @app_commands.command(name="marry-create", description="Принудительно зарегистрировать брак между двумя участниками")
     @app_commands.describe(user1="Первый участник", user2="Второй участник")

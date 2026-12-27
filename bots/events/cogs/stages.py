@@ -467,6 +467,31 @@ class StagePingRolePickRow(discord.ui.ActionRow["StagesSettingsView"]):
         await self.view.refresh(interaction)
 
 
+
+class StageAutoForumRow(discord.ui.ActionRow["StagesSettingsView"]):
+    @discord.ui.button(label="Автосоздать форум логов трибун", style=discord.ButtonStyle.success)
+    async def on_auto(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await safe_defer(interaction):
+            return
+        guild = interaction.guild
+        if "COMMUNITY" not in guild.features:
+            return await send_error_card(interaction, "Требуется Сообщество", "Включите режим Сообщества в настройках сервера Discord.")
+        overwrites = {
+            guild.default_role: discord.PermissionOverwrite(view_channel=False),
+            guild.me: discord.PermissionOverwrite(
+                view_channel=True, send_messages=True, send_messages_in_threads=True,
+                create_public_threads=True, manage_threads=True,
+            ),
+        }
+        try:
+            forum = await guild.create_forum(name="логи-трибун", overwrites=overwrites, topic="Форум логов и запросов трибун • Noris")
+            created = await forum.create_thread(name="Логи трибун и микрофонов", content="Ветка логов запусков, завершений и запросов спикеров.")
+            await update_stage_config(guild.id, log_channel_id=created.thread.id)
+        except (discord.Forbidden, discord.HTTPException):
+            return await send_error_card(interaction, "Ошибка прав", "Не удалось создать форум.")
+        await self.view.refresh(interaction)
+
+
 class StagesSettingsView(NorisLayout):
     def __init__(self, guild: discord.Guild, caller: discord.Member):
         super().__init__(timeout=300)
@@ -498,6 +523,7 @@ class StagesSettingsView(NorisLayout):
                 StageAnnPickRow(),
                 StageLogPickRow(),
                 StagePingRolePickRow(),
+                StageAutoForumRow(),
             )
         )
 

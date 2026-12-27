@@ -38,6 +38,7 @@ from core.staff_engine.views import (
     StaffShopView,
     StaffTableView,
     build_leave_report_view,
+    build_staff_profile_image_payload,
     build_staff_profile_view,
     can_manage_branch,
     member_has_branch_role,
@@ -408,8 +409,8 @@ async def register_staff_branch(bot: commands.Bot, spec: BranchSpec):
                 await w.flush_single_member(guild, member)
                 profile = await ensure_staff_member(guild.id, target.id, spec.key)
 
-            view = await build_staff_profile_view(guild, member or target, spec, profile, has_role=has_role)
-            await interaction.followup.send(view=view)
+            view, img_file = await build_staff_profile_image_payload(guild, member or target, spec, profile, has_role=has_role)
+            await interaction.followup.send(view=view, file=img_file)
 
         app_commands.describe(user="Сотрудник (пусто = ваш профиль)")(cmd_profile)
         bot.tree.add_command(

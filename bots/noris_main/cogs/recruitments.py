@@ -5,6 +5,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 from core.permissions import has_category_access, is_user_quarantined, require_category
+from core.staff_engine.db import get_global_staff_config, update_global_staff_config
 from core.style import (
     NorisLayout,
     clean_inline,
@@ -575,6 +576,7 @@ STAFF_GLOBAL_CHANNELS = [
 ]
 
 STAFF_GLOBAL_ROLES = [
+    ("global_staff_role_id", "Общая роль Staff (выдаётся при назначении на любую ветку)"),
     ("verify_male_role_id", "Верификация: Парень (для /verify-many)"),
     ("verify_female_role_id", "Верификация: Девушка (для /verify-many)"),
     ("verify_unverify_role_id", "Верификация: Unverify (снимается в /verify-many)"),
@@ -617,7 +619,10 @@ class StaffGlobalRolePickRow(discord.ui.ActionRow["StaffGlobalSettingsView"]):
         role = select.values[0]
         if role.is_default():
             return await send_error_card(interaction, "Ошибка", "Нельзя выбрать `@everyone`.")
-        await update_main_settings(interaction.guild.id, **{self.view.selected_slot: role.id})
+        if self.view.selected_slot == "global_staff_role_id":
+            await update_global_staff_config(interaction.guild.id, global_staff_role_id=role.id)
+        else:
+            await update_main_settings(interaction.guild.id, **{self.view.selected_slot: role.id})
         await self.view.refresh(interaction)
 
 
@@ -675,9 +680,11 @@ class StaffGlobalSettingsView(NorisLayout):
                 StaffGlobalChannelPickRow(),
             ]
         else:
+            gcfg = await get_global_staff_config(self.guild.id)
             lines = [f"**Слот:** `{dict(STAFF_GLOBAL_ROLES).get(self.selected_slot, '—')}`", ""]
             for k, lbl in STAFF_GLOBAL_ROLES:
-                val = f"<@&{st[k]}>" if st.get(k) else "`Не задана`"
+                rid = gcfg.get("global_staff_role_id") if k == "global_staff_role_id" else st.get(k)
+                val = f"<@&{rid}>" if rid else "`Не задана`"
                 lines.append(f"• **{lbl}:** {val}")
             rows = [
                 StaffGlobalSwitchRow(self.mode),

@@ -10,7 +10,7 @@ from core.permissions import init_permissions_db
 from core.staff_engine import init_staff_db, register_staff_dynamic_items
 from core.style import send_error_card
 from bots.moderation.db import init_mod_db
-from bots.moderation.cogs.privates import PrivateControlButton
+from bots.moderation.cogs.privates import PrivateActionSelect, PrivateControlButton
 from bots.moderation.cogs.tickets import (
     AppealDecisionButton,
     AppealOpenButton,
@@ -53,6 +53,7 @@ class ModerationBot(commands.Bot):
             AppealDecisionButton,
             CallSpawnButton,
             CallClaimButton,
+            PrivateActionSelect,
             PrivateControlButton,
         )
 

@@ -1,9 +1,12 @@
+import asyncio
+import io
 import math
 import re
 import time
 import discord
 from discord.ext import commands
 from core.economy import add_balance, format_currency, get_economy_config
+from core.image_cards import fetch_image_bytes, render_staff_profile_card
 from core.permissions import has_category_access, is_user_quarantined
 from core.style import (
     NorisLayout,
@@ -34,7 +37,9 @@ from core.staff_engine.db import (
     end_active_leaves,
     ensure_staff_member,
     get_active_approved_leave,
+    get_all_branch_staff_role_ids,
     get_branch_config,
+    get_global_staff_config,
     get_branch_weekly_totals,
     get_leave_by_id,
     get_staff_member,
@@ -52,6 +57,7 @@ from core.staff_engine.db import (
     set_task_message,
     submit_task_proof,
     update_branch_config,
+    update_global_staff_config,
     update_staff_member,
 )
 from core.staff_engine.spec import BRANCH_SPECS, BranchSpec
@@ -68,14 +74,16 @@ ROLE_SLOTS = [
     ("curator_role_id", "Роль куратора ветки"),
     ("vacation_role_id", "Роль на время отпуска (опц.)"),
     ("blacklist_role_id", "Роль ЧС ветки (опц.)"),
+    ("global_staff_role_id", "Общая роль Staff (выдаётся всем веткам)"),
 ]
 
 LOG_SLOTS = [
     ("log_manage_channel_id", "Логи управления составом"),
+    ("log_warns_channel_id", "Логи выговоров и устных"),
     ("log_vacation_channel_id", "Заявки на отпуск"),
     ("log_timeoff_channel_id", "Заявки на отгул"),
     ("log_task_channel_id", "Канал/ветка заданий"),
-    ("log_shop_channel_id", "Логи покупок в магазине"),
+    ("log_shop_channel_id", "Логи покупок и выплат"),
     ("log_blacklist_channel_id", "Логи ЧС ветки"),
 ]
 
@@ -98,6 +106,49 @@ async def can_manage_branch(guild: discord.Guild, member: discord.Member, spec: 
     if cfg is None:
         cfg = await get_branch_config(guild.id, spec.key)
     return member_is_branch_curator(member, cfg)
+
+
+async def sync_global_staff_role(
+    guild: discord.Guild,
+    member: discord.Member | None,
+    *,
+    force_has_branch: bool | None = None,
+    removed_branch_role_id: int | None = None,
+) -> str:
+    """
+    Автоматически синхронизирует общую роль Staff:
+    - Выдаёт её, если у пользователя есть хотя бы одна роль из всех 6 веток стаффа.
+    - Снимает её, только если пользователь больше не состоит ни в одной ветке.
+    """
+    if member is None:
+        return ""
+    gcfg = await get_global_staff_config(guild.id)
+    staff_rid = gcfg.get("global_staff_role_id")
+    if not staff_rid:
+        return ""
+    staff_role = guild.get_role(int(staff_rid))
+    if not staff_role or staff_role >= guild.me.top_role:
+        return ""
+
+    if force_has_branch is True:
+        should_have = True
+    else:
+        branch_rids = await get_all_branch_staff_role_ids(guild.id)
+        member_rids = {r.id for r in member.roles if not r.is_default()}
+        if removed_branch_role_id is not None:
+            member_rids.discard(int(removed_branch_role_id))
+        should_have = bool(member_rids & branch_rids)
+
+    try:
+        if should_have and staff_role not in member.roles:
+            await member.add_roles(staff_role, reason="Noris Staff: автовыдача общей роли Staff")
+            return f" + {staff_role.mention}"
+        if not should_have and staff_role in member.roles:
+            await member.remove_roles(staff_role, reason="Noris Staff: снят со всех веток, снятие общей роли Staff")
+            return f" (снята общая роль {staff_role.mention})"
+    except (discord.Forbidden, discord.HTTPException):
+        pass
+    return ""
 
 
 def fmt_role(guild: discord.Guild, role_id: int | None) -> str:
@@ -240,6 +291,93 @@ async def build_staff_profile_view(
     ]
     view.add_item(discord.ui.Container(*items, accent_color=None))
     return view
+
+
+async def build_staff_profile_image_payload(
+    guild: discord.Guild,
+    target: discord.abc.User,
+    spec: BranchSpec,
+    profile: dict,
+    *,
+    has_role: bool = True,
+) -> tuple[NorisLayout, discord.File]:
+    """Рендерит профиль сотрудника ветки в виде PNG-карточки и упаковывает в Components V2."""
+    cfg = await get_branch_config(guild.id, spec.key)
+    now = int(time.time())
+    joined_at = int(profile.get("joined_at") or now)
+    days_on = max(0, (now - joined_at) // 86400)
+    voice_str = format_voice_short(int(profile.get("voice_seconds") or 0))
+    max_warns = int(cfg.get("max_warns") or 3)
+
+    status_raw, _, _ = await resolve_staff_status(
+        guild.id,
+        target.id,
+        spec.key,
+        has_role=has_role,
+        profile=profile,
+    )
+
+    week_pairs = get_current_week_day_keys()
+    week_activity = await get_week_activity(guild.id, target.id, spec.key, [dk for _, dk in week_pairs])
+    week_points = sum(v.get("points", 0) for v in week_activity.values())
+
+    week_cells: list[tuple[str, str, bool]] = []
+    for lbl, dk in week_pairs:
+        day_rec = week_activity.get(dk, {})
+        if spec.norm_metric == "voice_seconds":
+            sec = int(day_rec.get("voice_seconds", 0))
+            week_cells.append((lbl, format_voice_short(sec), sec > 0))
+        elif spec.norm_metric == "actions_count":
+            cnt = int(day_rec.get("actions_count", 0))
+            week_cells.append((lbl, str(cnt), cnt > 0))
+        else:
+            pts = int(day_rec.get("points", 0))
+            week_cells.append((lbl, f"{pts} б.", pts > 0))
+
+    extra = profile.get("extra_stats_dict") or {}
+    stat_items = [(label, format_number(extra.get(key, 0))) for key, label in spec.stat_fields]
+    if not stat_items:
+        stat_items = [("Всего баллов", format_number(profile.get("points", 0)))]
+
+    avatar_bytes = await fetch_image_bytes(target.display_avatar.with_size(256).url)
+    png_bytes = await asyncio.to_thread(
+        render_staff_profile_card,
+        branch_key=spec.key,
+        branch_title=spec.title,
+        branch_code=spec.code,
+        staff_number=int(profile["staff_number"]),
+        username=target.name,
+        display_name=getattr(target, "display_name", target.name),
+        user_id=target.id,
+        status_raw=status_raw,
+        days_on_branch=days_on,
+        level=int(profile.get("level") or 1),
+        rating=float(profile.get("rating") or 5.0),
+        currency_name=spec.currency_name,
+        points=int(profile.get("points") or 0),
+        salary=int(profile.get("salary") or 0),
+        warns=int(profile.get("warns") or 0),
+        max_warns=max_warns,
+        verbal_warns=int(profile.get("verbal_warns") or 0),
+        voice_str=voice_str,
+        stat_items=stat_items,
+        week_cells=week_cells,
+        week_points=week_points,
+        weekly_norm=int(cfg.get("weekly_norm") or 50),
+        avatar_bytes=avatar_bytes,
+        has_role=has_role,
+    )
+
+    filename = f"profile_{spec.key}_{target.id}.png"
+    file = discord.File(io.BytesIO(png_bytes), filename=filename)
+    view = NorisLayout(timeout=None)
+    view.add_item(
+        discord.ui.Container(
+            discord.ui.MediaGallery(discord.MediaGalleryItem(media=f"attachment://{filename}")),
+            accent_color=None,
+        )
+    )
+    return view, file
 
 
 # ==============================================================================
@@ -760,6 +898,18 @@ class ManageCurrencyModal(discord.ui.Modal, title="Управление балл
         self.panel.notice = "Показатели сотрудника обновлены."
         await self.panel.refresh(interaction)
 
+        cfg = await get_branch_config(guild.id, spec.key)
+        spawn_background(
+            send_log_card(
+                guild,
+                cfg.get("log_manage_channel_id"),
+                f"{spec.branch_ru} • Изменение показателей",
+                f"• **Сотрудник:** {self.panel.target.mention} (`{self.panel.target.id}`)\n• **Куратор:** {interaction.user.mention}\n• **Изменения:** дельты `{deltas or '—'}`, поля `{updates or '—'}`",
+                self.panel.target,
+            ),
+            label="staff_currency_log",
+        )
+
 
 class ManagePrimaryRow(discord.ui.ActionRow["StaffManagePanelView"]):
     def __init__(self, *, on_branch: bool, has_archive: bool, salary_amount: int):
@@ -824,9 +974,10 @@ class ManagePrimaryRow(discord.ui.ActionRow["StaffManagePanelView"]):
         except (discord.Forbidden, discord.HTTPException):
             return await send_error_card(interaction, "Ошибка прав", f"Не удалось выдать роль {role.mention}.")
 
+        staff_note = await sync_global_staff_role(guild, target, force_has_branch=True)
         profile = await ensure_staff_member(guild.id, target.id, spec.key)
         await update_staff_member(guild.id, target.id, spec.key, status="Активен")
-        self.view.notice = f"Назначен на **{spec.title}** (`{spec.code} #{profile['staff_number']}`), выдана {role.mention}."
+        self.view.notice = f"Назначен на **{spec.title}** (`{spec.code} #{profile['staff_number']}`), выдана {role.mention}{staff_note}."
         await self.view.refresh(interaction)
 
         spawn_background(
@@ -857,11 +1008,12 @@ class ManagePrimaryRow(discord.ui.ActionRow["StaffManagePanelView"]):
                 except (discord.Forbidden, discord.HTTPException):
                     pass
 
+        staff_note = await sync_global_staff_role(guild, target, removed_branch_role_id=cfg.get("staff_role_id"))
         await end_active_leaves(guild.id, self.view.target.id, spec.key)
         if await get_staff_member(guild.id, self.view.target.id, spec.key):
             await update_staff_member(guild.id, self.view.target.id, spec.key, status="Неактивен")
 
-        self.view.notice = f"Сотрудник {self.view.target.mention} снят с должности **{spec.title}**."
+        self.view.notice = f"Сотрудник {self.view.target.mention} снят с должности **{spec.title}**{staff_note}."
         await self.view.refresh(interaction)
 
         spawn_background(
@@ -980,6 +1132,17 @@ class ManageWarnsRow(discord.ui.ActionRow["StaffManagePanelView"]):
         await update_staff_member(interaction.guild.id, self.view.target.id, self.view.spec.key, warns=new_w)
         self.view.notice = f"Выговоры обновлены: `{new_w}/{max_w}`."
         await self.view.refresh(interaction)
+        action_txt = "Выдан выговор (+1)" if delta > 0 else "Снят выговор (-1)"
+        spawn_background(
+            send_log_card(
+                interaction.guild,
+                cfg.get("log_warns_channel_id") or cfg.get("log_manage_channel_id"),
+                f"{self.view.spec.branch_ru} • {action_txt}",
+                f"• **Сотрудник:** {self.view.target.mention} (`{self.view.target.id}`)\n• **Куратор:** {interaction.user.mention}\n• **Счётчик выговоров:** `{new_w}/{max_w}`",
+                self.view.target,
+            ),
+            label="staff_warn_log",
+        )
 
     async def on_warn_add(self, interaction: discord.Interaction):
         await self._change_warn(interaction, 1)
@@ -1002,6 +1165,16 @@ class ManageWarnsRow(discord.ui.ActionRow["StaffManagePanelView"]):
             await update_staff_member(interaction.guild.id, self.view.target.id, self.view.spec.key, verbal_warns=new_v)
             self.view.notice = f"Выдан устный пред (`{new_v}/2`)."
         await self.view.refresh(interaction)
+        spawn_background(
+            send_log_card(
+                interaction.guild,
+                cfg.get("log_warns_channel_id") or cfg.get("log_manage_channel_id"),
+                f"{self.view.spec.branch_ru} • Выдан устный пред",
+                f"• **Сотрудник:** {self.view.target.mention} (`{self.view.target.id}`)\n• **Куратор:** {interaction.user.mention}\n• **Итог:** {self.view.notice}",
+                self.view.target,
+            ),
+            label="staff_verbal_add_log",
+        )
 
     async def on_verbal_sub(self, interaction: discord.Interaction):
         if not await safe_defer(interaction):
@@ -1300,7 +1473,12 @@ class SettingsRolePickRow(discord.ui.ActionRow["StaffSettingsView"]):
         role = select.values[0]
         if role.is_default() or role.managed:
             return await send_error_card(interaction, "Ошибка", "Нельзя выбрать `@everyone` или роль интеграции.")
-        await update_branch_config(interaction.guild.id, self.view.spec.key, **{self.view.selected_role_slot: role.id})
+        if self.view.selected_role_slot == "global_staff_role_id":
+            if role >= interaction.guild.me.top_role:
+                return await send_error_card(interaction, "Ошибка иерархии", f"Роль {role.mention} выше или равна роли бота.")
+            await update_global_staff_config(interaction.guild.id, global_staff_role_id=role.id)
+        else:
+            await update_branch_config(interaction.guild.id, self.view.spec.key, **{self.view.selected_role_slot: role.id})
         await self.view.refresh(interaction)
 
 
@@ -1309,7 +1487,10 @@ class SettingsRoleClearRow(discord.ui.ActionRow["StaffSettingsView"]):
     async def on_clear(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not await safe_defer(interaction):
             return
-        await update_branch_config(interaction.guild.id, self.view.spec.key, **{self.view.selected_role_slot: None})
+        if self.view.selected_role_slot == "global_staff_role_id":
+            await update_global_staff_config(interaction.guild.id, global_staff_role_id=None)
+        else:
+            await update_branch_config(interaction.guild.id, self.view.spec.key, **{self.view.selected_role_slot: None})
         await self.view.refresh(interaction)
 
 
@@ -1340,6 +1521,69 @@ class SettingsLogBtnsRow(discord.ui.ActionRow["StaffSettingsView"]):
         if not await safe_defer(interaction):
             return
         await update_branch_config(interaction.guild.id, self.view.spec.key, **{self.view.selected_log_slot: None})
+        await self.view.refresh(interaction)
+
+    @discord.ui.button(label="Автосоздать форум и посты", style=discord.ButtonStyle.success)
+    async def on_auto_forum(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await safe_defer(interaction):
+            return
+        guild = interaction.guild
+        spec = self.view.spec
+        if "COMMUNITY" not in guild.features:
+            return await send_error_card(
+                interaction,
+                "Требуется Сообщество (Community)",
+                "Для автосоздания форума включите режим Сообщества в настройках сервера Discord, либо укажите ID каналов вручную.",
+            )
+
+        cfg = await get_branch_config(guild.id, spec.key)
+        posts = [
+            ("log_manage_channel_id", "Управление составом", f"Логи назначений, снятий и изменений показателей ветки {spec.branch_ru}."),
+            ("log_warns_channel_id", "Выговоры и устные", f"Логи выдачи и снятия выговоров и устных предупреждений ({spec.branch_ru})."),
+            ("log_vacation_channel_id", "Заявки на отпуск", f"Отчёты на отпуск сотрудников ветки {spec.branch_ru}."),
+            ("log_timeoff_channel_id", "Заявки на отгул", f"Запросы на короткие отгулы сотрудников ветки {spec.branch_ru}."),
+            ("log_task_channel_id", "Задания ветки", f"Активные и выполненные задания ветки {spec.branch_ru}."),
+            ("log_shop_channel_id", "Магазин и выплаты", f"Покупки в магазине стаффа и выплаты зарплат ({spec.branch_ru})."),
+            ("log_blacklist_channel_id", "Чёрный список", f"Логи внесения и выноса из ЧС ветки {spec.branch_ru}."),
+        ]
+        missing = [p for p in posts if not cfg.get(p[0])]
+        if not missing:
+            return await send_error_card(
+                interaction,
+                "Уже настроено",
+                "Все ветки логов уже привязаны. Чтобы пересоздать какую-либо ветку, сначала очистите её.",
+            )
+
+        overwrites = {
+            guild.default_role: discord.PermissionOverwrite(view_channel=False),
+            guild.me: discord.PermissionOverwrite(
+                view_channel=True, send_messages=True, send_messages_in_threads=True,
+                create_public_threads=True, manage_threads=True,
+            ),
+        }
+        for rk in ("staff_role_id", "curator_role_id"):
+            r = guild.get_role(cfg.get(rk)) if cfg.get(rk) else None
+            if r:
+                overwrites[r] = discord.PermissionOverwrite(view_channel=True, send_messages_in_threads=True)
+
+        try:
+            forum = await guild.create_forum(
+                name=f"логи-{spec.plural}",
+                overwrites=overwrites,
+                topic=f"Форум логов, отпусков и заданий ветки {spec.branch_ru} • Noris",
+            )
+        except (discord.Forbidden, discord.HTTPException):
+            return await send_error_card(interaction, "Ошибка прав", "Не удалось создать форум-канал («Управление каналами»).")
+
+        updates = {}
+        for col, title, starter in missing:
+            try:
+                created = await forum.create_thread(name=title, content=starter)
+                updates[col] = created.thread.id
+            except (discord.Forbidden, discord.HTTPException):
+                pass
+        if updates:
+            await update_branch_config(guild.id, spec.key, **updates)
         await self.view.refresh(interaction)
 
 
@@ -1414,13 +1658,16 @@ class StaffSettingsView(NorisLayout):
         rows: list[discord.ui.ActionRow] = [SettingsTabRow(self.tab)]
 
         if self.tab == "roles":
+            gcfg = await get_global_staff_config(self.guild.id)
             slot_lbl = dict(ROLE_SLOTS).get(self.selected_role_slot, "—")
             body = (
                 f"**Редактируемый параметр:** `{slot_lbl}`\n\n"
                 f"• **Основная роль ({self.spec.title}):** {fmt_role(self.guild, cfg.get('staff_role_id'))}\n"
                 f"• **Роль куратора:** {fmt_role(self.guild, cfg.get('curator_role_id'))}\n"
                 f"• **Роль отпуска:** {fmt_role(self.guild, cfg.get('vacation_role_id'))}\n"
-                f"• **Роль ЧС ветки:** {fmt_role(self.guild, cfg.get('blacklist_role_id'))}"
+                f"• **Роль ЧС ветки:** {fmt_role(self.guild, cfg.get('blacklist_role_id'))}\n"
+                f"• **Общая роль Staff (все ветки):** {fmt_role(self.guild, gcfg.get('global_staff_role_id'))}\n\n"
+                "-# Общая роль Staff выдаётся автоматически при назначении на любую ветку и снимается только при снятии со всех веток."
             )
             rows.extend([SettingsRoleSlotRow(self.selected_role_slot), SettingsRolePickRow(), SettingsRoleClearRow()])
         elif self.tab == "logs":
@@ -1521,6 +1768,8 @@ class BlacklistAddModal(discord.ui.Modal, title="Добавить в ЧС вет
                 except (discord.Forbidden, discord.HTTPException):
                     pass
 
+        if member:
+            await sync_global_staff_role(guild, member, removed_branch_role_id=cfg.get("staff_role_id"))
         await end_active_leaves(guild.id, self.target.id, spec.key)
         if await get_staff_member(guild.id, self.target.id, spec.key):
             await update_staff_member(guild.id, self.target.id, spec.key, status="Неактивен")
