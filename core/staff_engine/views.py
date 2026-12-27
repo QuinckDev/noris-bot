@@ -1198,12 +1198,13 @@ class AddStaffShopItemModal(discord.ui.Modal, title="Добавить товар
     desc_in = discord.ui.TextInput(label="Описание", placeholder="Краткое описание товара", max_length=200, required=False)
     price_in = discord.ui.TextInput(label="Цена в баллах ветки", placeholder="50", max_length=8)
     type_in = discord.ui.TextInput(
-        label="Тип: remove_warn / remove_verbal / coins / role / custom",
+        label="Тип товара (remove_warn/coins/role/custom)",
+        placeholder="remove_warn, remove_verbal, coins, role, custom",
         default="custom",
         max_length=20,
     )
     payload_in = discord.ui.TextInput(
-        label="Параметр (для coins: сумма; для role: ID роли)",
+        label="Параметр (coins: сумма / role: ID роли)",
         placeholder="Необязательно",
         required=False,
         max_length=32,
@@ -1918,7 +1919,7 @@ class CreateTaskModal(discord.ui.Modal, title="Создать задание д�
     desc_in = discord.ui.TextInput(label="Описание задания", style=discord.TextStyle.paragraph, max_length=600, required=True)
     pts_in = discord.ui.TextInput(label="Награда в баллах ветки", default="15", max_length=6, required=True)
     coins_in = discord.ui.TextInput(label="Доп. награда в монетах (0 = без монет)", default="0", max_length=8, required=False)
-    deadline_in = discord.ui.TextInput(label="Дедлайн (например: 24h, 3d; пусто = без срока)", required=False, max_length=20)
+    deadline_in = discord.ui.TextInput(label="Дедлайн (24h, 3d; пусто = без срока)", required=False, max_length=20)
 
     def __init__(self, spec: BranchSpec, assignee: discord.Member | None):
         super().__init__()

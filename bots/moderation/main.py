@@ -59,7 +59,13 @@ class ModerationBot(commands.Bot):
         for ext_name in MOD_EXTENSIONS:
             await self.load_extension(ext_name)
 
-        await self.tree.sync()
+        try:
+            synced = await self.tree.sync()
+            print(f"[Moderation] Синхронизировано команд: {len(synced)}")
+        except discord.HTTPException:
+            print("[Moderation] Ошибка синхронизации команд Discord:")
+            traceback.print_exc()
+            raise
 
     async def _on_tree_error(self, interaction: discord.Interaction, error: app_commands.AppCommandError):
         if isinstance(error, app_commands.CheckFailure):

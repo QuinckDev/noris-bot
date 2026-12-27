@@ -1,6 +1,6 @@
 import time
 import traceback
-from typing import Optional
+from typing import Optional, Union
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
@@ -1019,7 +1019,7 @@ class ModerationMenuCog(commands.Cog):
         self,
         interaction: discord.Interaction,
         user: discord.Member,
-        channel: Optional[discord.abc.GuildChannel] = None,
+        channel: Optional[Union[discord.TextChannel, discord.VoiceChannel, discord.StageChannel]] = None,
     ):
         if not interaction.guild or not isinstance(interaction.user, discord.Member):
             return
@@ -1101,7 +1101,7 @@ class ModerationMenuCog(commands.Cog):
         await view.build()
         await interaction.followup.send(view=view, ephemeral=True)
 
-    async def ctx_suspend_channel(self, interaction: discord.Interaction, member: discord.Member):
+    async def ctx_suspend_channel(self, interaction: discord.Interaction, message: discord.Message):
         if not interaction.guild or not isinstance(interaction.user, discord.Member):
             return
         if await is_user_quarantined(interaction.guild.id, interaction.user.id):
@@ -1109,11 +1109,16 @@ class ModerationMenuCog(commands.Cog):
         cfg = await get_mod_config(interaction.guild.id)
         if not await is_moderator_staff(interaction.user, cfg):
             return await send_error_card(interaction, "Доступ закрыт", "Отстранять от канала могут только модераторы.")
+        member = interaction.guild.get_member(message.author.id)
+        if not member:
+            return await send_error_card(interaction, "Ошибка", "Автор сообщения уже покинул сервер.")
         if member.bot:
             return await send_error_card(interaction, "Ошибка", "Нельзя отстранить бота.")
-        ch = member.voice.channel if (member.voice and member.voice.channel) else interaction.channel
+        ch = message.channel
+        if isinstance(ch, discord.Thread):
+            ch = ch.parent
         if not isinstance(ch, (discord.TextChannel, discord.VoiceChannel, discord.StageChannel)):
-            return await send_error_card(interaction, "Ошибка", "Неподходящий канал.")
+            return await send_error_card(interaction, "Ошибка", "Отстранение недоступно для этого типа канала.")
         await interaction.response.send_modal(SuspendChannelModal(member, ch))
 
     async def ctx_change_nick(self, interaction: discord.Interaction, member: discord.Member):

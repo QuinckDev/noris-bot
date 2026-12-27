@@ -53,7 +53,7 @@ class SetPunishmentDurationModal(discord.ui.Modal):
 
 class SetLogThreadModal(discord.ui.Modal, title="Указать ID канала или ветки"):
     thread_input = discord.ui.TextInput(
-        label="ID текстового канала / ветки форума (или ссылка)",
+        label="ID канала / ветки форума (или ссылка)",
         placeholder="Например: 1312345678901234567",
         max_length=120,
     )
